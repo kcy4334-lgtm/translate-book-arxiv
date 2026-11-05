@@ -60,14 +60,18 @@ _CAPTION_RE = re.compile(r'\\caption\s*(?:\[[^\]]*\])?\s*\{')
 
 
 def _balanced(text, open_at):
-    depth = 0
-    for i in range(open_at, len(text)):
+    depth, i = 0, open_at
+    while i < len(text):
+        if text[i] == '\\':
+            i += 2                  # an escaped brace is a character
+            continue
         if text[i] == '{':
             depth += 1
         elif text[i] == '}':
             depth -= 1
             if depth == 0:
                 return i + 1
+        i += 1
     return -1
 
 
@@ -188,6 +192,14 @@ def check_table_headers(body):
     return len(tables), sum(1 for t in tables if _THEAD_RE.search(t))
 
 
+_FLOAT_NUMBER = r"[0-9A-Z]+(?:\.[0-9]+)*"
+
+
+def _float_number(text):
+    """`3` -> 3; `3.1`, `A1` and `IV` stay as printed."""
+    return int(text) if text.isdigit() else text
+
+
 def check_caption_numbers(temp_dir, body, lang):
     """Numbered table captions in the book, against captions in flat.tex.
 
@@ -218,18 +230,65 @@ def check_caption_numbers(temp_dir, body, lang):
     # numbers every table the paper prints.
     want = [u for u in mb.float_units(mb.strip_tex_comments(_read(flat)))
             if u["kind"] == "table" and u["number"]]
-    badge = re.compile(r"%s\s*(\d+)\s*\(\s*Table\s*(\d+)\s*\)"
-                       % re.escape(label))
+    # A section-scoped counter prints `표 3.1`, an appendix `표 A1`. Read as
+    # digits only, Shor's two tables were "2 in the source, 0 in the book".
+    badge = re.compile(r"%s\s*(%s)\s*\(\s*Table\s*(%s)\s*\)"
+                       % (re.escape(label), _FLOAT_NUMBER, _FLOAT_NUMBER))
     found, untranslated, disagree = [], [], []
     for m in badge.finditer(body):
-        here, original = int(m.group(1)), int(m.group(2))
+        here, original = _float_number(m.group(1)), _float_number(m.group(2))
         found.append(here)
         if here != original:
-            disagree.append("%s %d is labelled Table %d" % (label, here, original))
+            disagree.append("%s %s is labelled Table %s" % (label, here, original))
         text = _caption_text(body, m.end())
         if len(text) >= 16 and not _in_target_script(text, lang):
-            untranslated.append("%s %d: %s" % (label, here, text[:56]))
+            untranslated.append("%s %s: %s" % (label, here, text[:56]))
     return len(want), found, untranslated, disagree
+
+
+# In a <figcaption>, or in the paragraph a multi-panel figure's caption
+# becomes under its panels (VAE's Figures 4 and 5).
+_FIGURE_BADGE_RE = re.compile(
+    r"<(?:figcaption|p|caption)\b[^>]*>\s*<strong>([^<]*?)</strong>")
+
+
+def check_figure_numbers(temp_dir, body):
+    """Numbered figures the source has and the book does not show. Or None.
+
+    The inventory compares counts in different units and only fails on a
+    zero, so DDPM's book showed 9 of the 21 figures its source numbers and
+    passed. A figure's caption badge carries its number -- `그림 5 (Fig. 5)`,
+    or `Figure 5` when nothing is translated -- and the original's number is
+    what is compared.
+    """
+    flat = os.path.join(temp_dir, "flat.tex")
+    if not os.path.isfile(flat):
+        return None
+    here = os.path.dirname(os.path.abspath(__file__))
+    sys.path.insert(0, os.path.join(os.path.dirname(here), "scripts"))
+    try:
+        import merge_and_build as mb
+    except Exception:
+        return None
+    want = {str(u["number"]) for u in
+            mb.float_units(mb.strip_tex_comments(_read(flat)))
+            if u["kind"] == "figure" and u["number"] is not None}
+    seen = set()
+    for m in _FIGURE_BADGE_RE.finditer(body):
+        badge = m.group(1)
+        original = re.search(r"\(\s*Fig\.\s*([0-9A-Z.]+)\s*\)", badge)
+        if original:
+            seen.add(original.group(1).rstrip("."))
+            continue
+        plain = re.match(r"\s*(?:Figure|Fig\.)\s*(\d+(?:\.\d+)*|[A-Z]\.?\d+)",
+                         badge)
+        if plain:
+            seen.add(plain.group(1))
+    # Numbers before letters within each part: gpt3 numbers figures 1 to 4.11
+    # and then G.1, and a key of bare ints and strings could not be sorted.
+    return sorted(want - seen, key=lambda n: [(0, int(p), '') if p.isdigit()
+                                              else (1, 0, p)
+                                              for p in re.split(r"\.", n)])
 
 
 _CAPTION_END_RE = re.compile(
@@ -295,9 +354,13 @@ def check_collapsed_tables(temp_dir):
     html = os.path.join(temp_dir, 'book_doc.html')
     if not os.path.isfile(html):
         return 0, []
-    text = _read(html)
+    # Without the stylesheet: its comments name `<table>` and `<th>`, and a
+    # match opened inside one ran on to the first real table's end, so a
+    # comment read as a collapsed table and failed a book whose tables were
+    # all correct (2609.11801, 2026-10-09).
+    text = _STYLE_RE.sub(' ', _read(html))
     bad, examples = 0, []
-    for table in re.findall(r'<table.*?</table>', text, re.DOTALL):
+    for table in re.findall(r'<table\b.*?</table>', text, re.DOTALL):
         for cell in _CELL_RE.findall(table):
             # `--mathml` keeps the original TeX in `<annotation>` so a reader
             # can copy the formula out. It is never displayed, and it is TeX
@@ -496,6 +559,15 @@ def probe(temp_dir, strict=False, lang=None):
             print("   - %d table(s) have no header row, so nothing repeats "
                   "when they break across a page" % (total - headed))
 
+    if body is not None:
+        lost = check_figure_numbers(temp_dir, body)
+        if lost:
+            print()
+            print("figures the source numbers and the book does not show: %s"
+                  % ', '.join(lost[:12]))
+            fails.append("%d numbered figure(s) missing from the book"
+                         % len(lost))
+
     if lang and body is not None:
         counted = check_caption_numbers(temp_dir, body, lang)
         if counted:
@@ -513,7 +585,8 @@ def probe(temp_dir, strict=False, lang=None):
             if len(seen) != want:
                 fails.append("the source has %d numbered table caption(s), "
                              "the book shows %d" % (want, len(seen)))
-            elif sorted(seen) != list(range(1, want + 1)):
+            elif all(isinstance(n, int) for n in seen) \
+                    and sorted(seen) != list(range(1, want + 1)):
                 fails.append("table caption numbers are not 1..%d: %s"
                              % (want, sorted(seen)[:12]))
 

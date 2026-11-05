@@ -1,7 +1,7 @@
 ---
 name: translate-book
 description: Translate an arXiv paper, or any PDF/DOCX/EPUB book, into any language as a printable book. For arXiv papers it reads the LaTeX source, so equations, tables, figures and numbering survive. Parallel sub-agents translate the chunks; output is HTML, DOCX, EPUB and PDF.
-allowed-tools: Read, Write, Edit, Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/chunk_context.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/chunk_context.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/convert.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/convert.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/corpus_census.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/corpus_census.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/doctor.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/doctor.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/glossary.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/glossary.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/install_advisors.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/install_advisors.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/kb.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/kb.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/merge_and_build.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge_and_build.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/merge_meta.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge_meta.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/meta.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/meta.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/referee.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/referee.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/repair.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/repair.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/run_state.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/run_state.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/sidecar_edit.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/sidecar_edit.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/verify_chunk.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify_chunk.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/verify_tables.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify_tables.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/tests/consistency_probe.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/tests/consistency_probe.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/tests/dry_run.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/tests/dry_run.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/tests/format_probe.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/tests/format_probe.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/tests/inventory_probe.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/tests/inventory_probe.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/tests/layout_probe.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/tests/layout_probe.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/tests/leak_probe.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/tests/leak_probe.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/tests/source_probe.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/tests/source_probe.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/tests/table_probe.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/tests/table_probe.py:*), Glob, Grep, Agent, AskUserQuestion
+allowed-tools: Read, Edit(./**), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/chunk_context.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/chunk_context.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/convert.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/convert.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/corpus_census.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/corpus_census.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/doctor.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/doctor.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/glossary.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/glossary.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/install_advisors.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/install_advisors.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/kb.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/kb.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/merge_and_build.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge_and_build.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/merge_meta.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/merge_meta.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/meta.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/meta.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/referee.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/referee.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/render_pages.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/render_pages.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/repair.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/repair.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/run_state.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/run_state.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/sidecar_edit.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/sidecar_edit.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/verify_chunk.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify_chunk.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/scripts/verify_tables.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/scripts/verify_tables.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/tests/consistency_probe.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/tests/consistency_probe.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/tests/dry_run.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/tests/dry_run.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/tests/format_probe.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/tests/format_probe.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/tests/inventory_probe.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/tests/inventory_probe.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/tests/layout_probe.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/tests/layout_probe.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/tests/leak_probe.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/tests/leak_probe.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/tests/source_probe.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/tests/source_probe.py:*), Bash(python ${CLAUDE_PLUGIN_ROOT}/tests/table_probe.py:*), Bash(python3 ${CLAUDE_PLUGIN_ROOT}/tests/table_probe.py:*), Glob, Grep, Agent, AskUserQuestion
 metadata: {"openclaw":{"requires":{"bins":["python","pandoc"]},"homepage":"https://github.com/kcy4334-lgtm/translate-book-arxiv"}}
 ---
 
@@ -163,8 +163,9 @@ Spawn each by its agent name. Installed as a plain skill (by
 `install_advisors.py`) the names are `old-man`, `question-monster`,
 `fast-finder` and `referee`; installed as a plugin they carry its name,
 `translate-book-arxiv:old-man` and so on. Use whichever form your list of
-agent types shows. Give them the paths they need; they read, they do not run
-the pipeline. If neither form is listed, they are not installed: Step 0
+agent types shows. Give them the paths they need, the skill folder first
+(the folder holding this file's `scripts/`): their commands are written
+`python <skill>/scripts/...`. They read, they do not run the pipeline. If neither form is listed, they are not installed: Step 0
 reports that, and `install_advisors.py` fixes it.
 
 ## How to run commands
@@ -178,6 +179,10 @@ full path. Run each exactly as written, one per call.
   is asked to approve it. On one paper run as a plugin, 44 of 76 shell
   commands fell outside those rules, and 13 of them were the skill's own
   scripts with a `cd` or a pipe added.
+- **Through the Bash tool, never PowerShell:** the permission rules name
+  `Bash(python ...)`, so the same command run through PowerShell is not
+  covered and is refused or asked about. In one run of three papers, most of
+  the refused commands were the skill's own scripts sent through PowerShell.
 - **Files go through the file tools:** Read, Grep and Glob to look, Write and
   Edit to change. Not `cat`, `ls`, `head`, `grep`, `echo` or a heredoc.
 - **A check no script gives:** write it to a `.py` file in `<temp_dir>` with
@@ -247,7 +252,9 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/convert.py "<file_path>" --olang "<target_l
 
 If the user provided `temp_root`, add `--temp-root "<temp_root>"`. The temp
 directory leaf name remains `{filename}_temp/`; only the parent directory
-changes.
+changes. The skill pre-approves file writes only under the current directory
+(`Edit(./**)`, which covers the Write tool too), so a `temp_root` outside it
+asks the user before each write there. Tell the user that when they give one.
 
 #### Academic papers: use the arXiv LaTeX source
 
@@ -499,18 +506,24 @@ K47–K50 are what it costs when they are not.
 
 **Each chunk gets its own independent sub-agent** (1 chunk = 1 sub-agent = 1 fresh context). This prevents context accumulation and output truncation.
 
-**Dispatch as a work queue, not in batches.** Keep up to `concurrency`
-sub-agents in flight (default: 8, which is also what respects the rate limit)
-and start the next chunk the moment a slot frees. Do not wait for a whole
-group to finish.
+**In Claude Code, dispatch in foreground batches.** Send up to `concurrency`
+Agent calls (default: 8, which is also what respects the rate limit) in ONE
+message, each with `run_in_background: false`; they run at the same time and
+all return before your turn goes on. Then handle what landed and send the next
+batch. Run every other sub-agent of this skill the same way.
 
-Waiting for a batch means waiting for its slowest chunk, every time. Measured
-across three papers, that barrier costs 23%, 16% and 9% of wall-clock, and it
-buys nothing the queue does not also give: the term table is generated from
-`glossary.json` at DISPATCH time, so a glossary enriched by a chunk that just
-landed is already visible to the next chunk dispatched. The barrier's extra
-guarantee, that *all* of one group is merged before *any* of the next starts,
-is not something anything depends on.
+Why not a queue of background agents: the skill's `allowed-tools`, which let
+its scripts run and its files be written without asking, hold only for the
+turn that invoked the skill, and each background agent that finishes starts a
+new turn. Measured on 2026-10-09 with the plugin: the first 13 agents ran in
+the background, and every write after they finished, into the run's own
+folder, was refused, so an unattended run could not add the abstract it had
+found missing or render its pages for the visual check. In the foreground the
+whole run stays one turn. The cost is the batch barrier: each batch waits for
+its slowest chunk, measured at 23%, 16% and 9% of wall-clock on three papers.
+A runtime whose sub-agents do not end the turn can keep `concurrency` agents
+in flight and start the next chunk the moment a slot frees; the term table is
+generated from `glossary.json` at dispatch time either way.
 
 **Handle each chunk as it lands, in this order:** verify it (step 4.4), record
 it, then merge its meta (step 4.5). The order is not interchangeable,
@@ -518,7 +531,7 @@ it, then merge its meta (step 4.5). The order is not interchangeable,
 glossary before recording would file the wrong version. Nothing else has to
 wait for that chunk.
 
-**Spawn each sub-agent with the following task.** Use whatever sub-agent/background-agent mechanism your runtime provides (e.g. the Agent tool, sessions_spawn, or equivalent).
+**Spawn each sub-agent with the following task.** Use whatever sub-agent mechanism your runtime provides (e.g. the Agent tool with `run_in_background: false`, sessions_spawn, or equivalent).
 
 **Dispatch every chunk to the `translator` agent**: `translator` installed as
 a plain skill, `translate-book-arxiv:translator` installed as a plugin; use
@@ -578,6 +591,12 @@ python ${CLAUDE_PLUGIN_ROOT}/scripts/glossary.py print-terms-for-chunk "<temp_di
 ```
 
 Capture stdout. The CLI emits a 3-column markdown table (`原文 | 别名 | 译文`) of every term that either appears in this chunk (by source OR any alias) OR is in the top-N most-frequent terms book-wide. Inject the table as `{TERM_TABLE}` in rule #13 of the translation prompt. **If stdout is empty (no glossary, or no relevant terms), omit rule #13 from this chunk's prompt entirely**: do not leave a dangling `{TERM_TABLE}` placeholder.
+
+**Paste the table into the prompt; do not tell the translator to fetch it.**
+A shorter prompt is not worth it: a translator's own command can be refused,
+and it then translates without the glossary rather than stopping. In one run
+two translators were sent to fetch their table, both were refused, and their
+chunks came back with four terms rendered against the glossary.
 
 **Meta schema assembly**: before spawning a sub-agent, run:
 
@@ -901,8 +920,9 @@ Each sub-agent emitted an `output_chunk<NNNN>.meta.json` alongside its
 translated chunk. As each chunk lands and passes step 4.4, record it while the
 glossary is still the one that chunk was given, then merge its observations
 into the canonical glossary, so the next chunk dispatched sees the enriched
-one. Running this per chunk rather than per batch is what lets the work queue
-keep dispatching; the two subprocess calls take well under a second.
+one. Running this per chunk, before the next batch is sent, is what puts the
+terms a chunk found into the table the next batch is handed; the two
+subprocess calls take well under a second.
 
 You may also let a few completions accumulate and merge them together. What
 must not change is the order within a chunk: record before merge.
@@ -1232,19 +1252,23 @@ Translate the title to the target language. For Chinese, wrap in 书名号: `《
 Run the build script with the translated title:
 
 ```bash
-python ${CLAUDE_PLUGIN_ROOT}/scripts/merge_and_build.py --temp-dir "<temp_dir>" --title "<translated_title>" --cleanup
+python ${CLAUDE_PLUGIN_ROOT}/scripts/merge_and_build.py --temp-dir "<temp_dir>" --title "<translated_title>"
 ```
 
 If the user provided `epub_cover`, add `--cover "<epub_cover>"`. If the user
 provided `export_name`, add `--export-name "<export_name>"`.
 
-The `--cleanup` flag removes intermediate files (chunks, input.html, etc.) after a fully successful build. If the user asked to keep intermediates, omit `--cleanup`. The `chunk*.math.json` sidecars are deliberately kept so a later re-merge can still restore formulas.
+**Do not clean up here.** The review in step 7.5 reads the chunks and fixes
+what it finds in them, and a fix made in a chunk survives the next re-merge
+where a fix made only in `output.md` does not. An unattended run that cleaned
+up during the build found two defects on its pages and had to patch
+`output.md` by hand. Clean up in step 8, once nothing is left to fix.
 
 The script reads `output_lang` from `config.txt` automatically. Optional overrides: `--lang`, `--author`.
 
 Other flags:
 - `--build-only`: skip the merge and build straight from an existing `output.md`.
-  Needed for a temp dir already cleaned with `--cleanup`, where the chunks are gone.
+  Needed for a temp dir already cleaned up, where the chunks are gone.
 - `--force-html`: regenerate HTML even when `book_doc.html` looks newer than `output.md`.
 - `--docx-engine {pandoc,calibre}`: default `pandoc`, which produces native
   editable Word equations (OMML). Calibre's DOCX writer has no math support and
@@ -1343,12 +1367,22 @@ Then dispatch **one sub-agent per paper** to do what no probe can. Give each:
 
 - the built PDF and the ORIGINAL PDF (`ref_paper/<name>.pdf`),
 - `output.md`, `flat.tex`, and the `chunk*.math.json` sidecars,
-- a scratch directory of its own, and filenames prefixed with the paper.
+- `<temp_dir>/pages/` as its scratch directory, and filenames prefixed with
+  the paper.
 
-Tell it to **render both pages and read them as images** (PyMuPDF
-`page.get_pixmap(matrix=fitz.Matrix(2,2)).save(path)`) not to compare text
-dumps. Position is the whole point: a header that sits over the wrong column
-extracts identically to one that sits over the right column.
+Tell it to **render both pages and read them as images**, not to compare text
+dumps, with the skill's own command and the Read tool on the PNGs it lists:
+
+```bash
+python ${CLAUDE_PLUGIN_ROOT}/scripts/render_pages.py "<translated.pdf>" "<temp_dir>/pages" --prefix <paper>_<target_lang> --pages 7
+python ${CLAUDE_PLUGIN_ROOT}/scripts/render_pages.py "<original.pdf>" "<temp_dir>/pages" --prefix <paper>_src --pages 5
+```
+
+Position is the whole point: a header that sits over the wrong column
+extracts identically to one that sits over the right column. Give the agent
+these commands to run as written; a render script of its own is not one the
+skill pre-approves, and on an unattended run it was refused and no page was
+looked at.
 
 Ask for, per table and per algorithm float: the original page, the translated
 page, and either "matches" or a numbered list of concrete differences, each
@@ -1372,9 +1406,10 @@ in the body, carrying the `참고문헌` heading six pages inside its own list,
 and naming no authors on any title page. Every one of those was found by
 someone looking at pages.
 
-Dispatch **one sub-agent per paper** to render EVERY page at
-`fitz.Matrix(2, 2)` and read the images, not text dumps; a heading sitting
-on top of a figure extracts perfectly. Ask for a line per page ("p7: clean"
+Dispatch **one sub-agent per paper** to render EVERY page, with
+`python ${CLAUDE_PLUGIN_ROOT}/scripts/render_pages.py "<book.pdf>" "<temp_dir>/pages" --prefix <paper>_<target_lang>`,
+and read the images, not text dumps; a heading sitting on top of a figure
+extracts perfectly. Ask for a line per page ("p7: clean"
 or "p7: <what is wrong>"), then findings ranked by reader impact, then what
 it could NOT verify.
 
@@ -1414,6 +1449,16 @@ Report what the build actually said. If a check reported a shortfall (tables
 that did not convert, citations with no target, TOC entries whose page could not
 be resolved) say so with the numbers rather than rounding it up to "done".
 
+Then, unless the user asked to keep the intermediates, remove them:
+
+```bash
+python ${CLAUDE_PLUGIN_ROOT}/scripts/merge_and_build.py --temp-dir "<temp_dir>" --cleanup-only
+```
+
+It removes the chunks, `input.html` and the like, and keeps the
+`chunk*.math.json` sidecars so a later `--build-only` re-merge can still
+restore formulas.
+
 ### 9. Record What You Learned
 
 Two logs, and the first decision is which one a finding belongs in:
@@ -1430,6 +1475,14 @@ entry twice.
 
 **Only if it is not already there.** An empty diff is a fine outcome; most
 runs should produce one.
+
+**Where to write.** The logs live in the skill's own folder. When that folder
+is outside the folder you work in (a plugin install: every update replaces
+its files, and writes there are refused), write the same entries, in the same
+format, to `<temp_dir>/findings.md`, and end your final report with one line
+naming that file as findings for the skill's maintainers, to send as an
+issue. A refused write to the skill folder is the expected answer there, not
+an error to retry. `--cleanup-only` leaves `findings.md` in place.
 
 Add a KNOWLEDGE entry when you hit any of these:
 

@@ -25,6 +25,120 @@ def read(lines, heads, run_in_level=0):
     return mb.prefixes_from_lines(lines, heads, run_in_level)[0]
 
 
+class SentenceBertHeadings(unittest.TestCase):
+    """Two of Sentence-BERT's headings printed with no number."""
+
+    def test_a_wrapped_title_under_its_own_number_line(self):
+        lines = ['4', 'Evaluation - Semantic Textual', 'Similarity',
+                 'We evaluate ...']
+        heads = [(1, 'Evaluation - Semantic Textual Similarity', True)]
+        self.assertEqual(read(lines, heads), ['4'])
+
+    def test_a_ligature_in_the_pdf_still_matches(self):
+        lines = ['7', 'Computational Efﬁciency', 'Sentence ...']
+        heads = [(1, 'Computational Efficiency', True)]
+        self.assertEqual(read(lines, heads), ['7'])
+
+
+class AFixedChapter(unittest.TestCase):
+    r"""randmat is chapter 5 of a book (`\setcounter{chapter}{5}`) and prints
+    `5.1 Introduction`. Read as level 1, two parts did not fit, the heading
+    counted as unnumbered, and a stray `40` above another heading won."""
+
+    def test_the_chapter_part_is_allowed_for(self):
+        lines = ['5.1', 'Introduction', 'Text', '40',
+                 'Random matrices with independent rows', '5.4',
+                 'Random matrices with independent rows', 'In this section']
+        heads = [(1, 'Introduction', True),
+                 (1, 'Random matrices with independent rows', True)]
+        self.assertEqual(mb.prefixes_from_lines(lines, heads, offset=1)[0],
+                         ['5.1', '5.4'])
+
+    def test_a_cited_section_in_a_title_takes_its_number(self):
+        heads = [(4, 'For Section {s: rows}', False), (4, 'Plain', False)]
+        self.assertEqual(mb.cited_titles(heads, {'s: rows': '5.4'}),
+                         [(4, 'For Section 5.4', False), (4, 'Plain', False)])
+
+
+class FormulaLettersKept(unittest.TestCase):
+    r"""higgs_atlas: three `$H\to ...$ channel` sections keyed "channel" once
+    the formula was deleted, met a stray "channel" line, and printed with no
+    number."""
+
+    def test_the_formula_letters_find_a_wrapped_title(self):
+        # planck: "3.1. Changes in the base ΛCDM parameters compared to" /
+        # "the 2013 data release".
+        lines = ['3.1. Changes in the base ΛCDM parameters compared to',
+                 'the 2013 data release', 'Text']
+        heads = [(2, r'Changes in the base $\rm{\Lambda CDM}$ parameters '
+                     r'compared to the 2013 data release', True)]
+        self.assertEqual(read(lines, heads), ['3.1.'])
+
+    def test_a_footnote_mark_run_into_the_title(self):
+        # planck: "7. Conclusions42".
+        self.assertEqual(read(['7. Conclusions42', 'Text'],
+                              [(1, 'Conclusions', True)]), ['7.'])
+
+    def test_the_formula_letters_find_the_number(self):
+        lines = ['channel', '4. H →ZZ(∗) →4ℓchannel', 'The search',
+                 '5. H→γγ channel', 'The search', '6. H→WW(∗)→eνµν channel']
+        heads = [(1, r'$H\to ZZ^{(*)}\to 4\ell$ channel', True),
+                 (1, r'$H{\rightarrow\,}\gamma\gamma$\ channel', True),
+                 (1, r'$H{\rightarrow\,}WW^{(*)}{\rightarrow\,}e\nu\mu\nu$ channel',
+                  True)]
+        self.assertEqual(read(lines, heads), ['4.', '5.', '6.'])
+
+    def test_a_heading_macro_is_expanded(self):
+        import shutil
+        import tempfile
+        temp = tempfile.mkdtemp(prefix='tb-hmacro-')
+        try:
+            with open(os.path.join(temp, 'flat.tex'), 'w', encoding='utf-8') as fh:
+                fh.write('\\newcommand{\\hww}{\\ensuremath{H{\\rightarrow\\,}WW}}\n'
+                         '\\section{$\\hww$ channel}\n'
+                         '\\section{\\ensuremath{H{\\rightarrow\\,}\\gamma}\\ channel}\n')
+            heads = mb.read_tex_headings(temp)
+        finally:
+            shutil.rmtree(temp, ignore_errors=True)
+        self.assertEqual([h[1] for h in heads],
+                         ['$H{\\rightarrow\\,}WW$ channel',
+                          '$H{\\rightarrow\\,}\\gamma$ channel'])
+
+
+class MathInTheTitle(unittest.TestCase):
+    def test_a_formula_mid_title_under_its_own_number_line(self):
+        # VAE's appendix B, as its PDF extracts.
+        lines = ['B', 'Solution of −DKL(qφ(z)||pθ(z)), Gaussian case',
+                 'The variational lower bound ...']
+        heads = [(1, r'Solution of $-D_{KL}(q_{\phi}(\mathbf{z}) || '
+                     r'p_{\theta}(\mathbf{z}))$, Gaussian case', True)]
+        self.assertEqual(read(lines, heads), ['B'])
+
+
+class RepeatedTitles(unittest.TestCase):
+    """ViT has "4.6 Self-supervision" and, in the appendix, "B.1.2
+    Self-supervision". One number was kept per title, so the second printed
+    with none while the body cited "B.1.2절"."""
+
+    def test_the_same_with_the_number_on_its_own_line(self):
+        """The ViT PDF sets the number apart: `4.6`, then the title."""
+        lines = ['4.6', 'Self-supervision', 'Transformers show ...',
+                 'B.1.2', 'Self-supervision', 'We employ ...']
+        heads = [(2, 'Self-supervision', True), (3, 'Self-supervision', True)]
+        self.assertEqual(read(lines, heads), ['4.6', 'B.1.2'])
+
+    def test_a_title_printed_twice_takes_its_numbers_in_order(self):
+        lines = ['4.6 Self-supervision', 'Transformers show ...',
+                 'B.1.2 Self-supervision', 'We employ ...']
+        heads = [(2, 'Self-supervision', True), (3, 'Self-supervision', True)]
+        self.assertEqual(read(lines, heads), ['4.6', 'B.1.2'])
+
+    def test_a_title_printed_once_still_numbers_every_use(self):
+        lines = ['2 Related work', 'Prior ...']
+        heads = [(1, 'Related work', True)]
+        self.assertEqual(read(lines, heads), ['2'])
+
+
 class SplitLineNumbers(unittest.TestCase):
     def test_a_number_on_the_line_above_is_read(self):
         lines = ['sine Similarity.', '1', 'Introduction', 'Gradient-based ...',

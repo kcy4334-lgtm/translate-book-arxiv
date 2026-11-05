@@ -20,6 +20,145 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import table_probe as tp
 
 
+class ResNetNesting(unittest.TestCase):
+    r"""ResNet defines `\tabincell` as a tabular and puts one in each of four
+    header cells. The template counted as table 1, the inner ones ended their
+    table early, and a correct book drew 40 findings."""
+
+    TEX = (r'\newcommand{\tabincell}[2]{\begin{tabular}{@{}#1@{}}#2\end{tabular}}'
+           '\n' r'\begin{tabular}{l|c}' '\n'
+           r'\begin{tabular}{@{}c@{}}LOC \\ method\end{tabular} & err \\' '\n'
+           r'\hline' '\n' r'A & 1.5 \\' '\n' r'B & 2.5 \\' '\n'
+           r'\end{tabular}' '\n')
+
+    def test_the_template_and_the_inner_tabular_are_not_tables(self):
+        units = tp.tabular_units(self.TEX)
+        self.assertEqual(len(units), 1)
+        self.assertEqual(units[0][0], 2)
+
+    def test_a_printed_hash_is_not_a_template(self):
+        # BERT: `\#1 Ensemble - nlnet`.
+        tex = r'\begin{tabular}{ll}\#1 Ensemble & 86.0 \\\end{tabular}'
+        self.assertEqual(len(tp.tabular_units(tex)), 1)
+
+    def test_blank_spacing_rows_are_not_counted_on_either_side(self):
+        # GPT-3's poem table: `\\ \\` and `& \\` between stanzas.
+        body = 'a & b \\\\\n \\\\ \\\\\n & \\\\\nc & d \\\\'
+        page = ('<table><tr><td>a</td><td>b</td></tr><tr><td></td><td></td>'
+                '</tr><tr><td></td><td></td></tr><tr><td></td><td></td></tr>'
+                '<tr><td>c</td><td>d</td></tr></table>')
+        self.assertEqual(tp.check_table(1, 2, body, page), [])
+
+    def test_a_table_inside_a_cell_is_that_cells_text(self):
+        html = ('<table><tr><td><table><tr><td>LOC</td></tr><tr><td>method'
+                '</td></tr></table></td><td>err</td></tr>'
+                '<tr><td>A</td><td>1.5</td></tr></table><table><tr><td>x'
+                '</td></tr></table>')
+        blocks = tp.outer_tables(html)
+        self.assertEqual(len(blocks), 2)
+        self.assertEqual(tp.html_rows(blocks[0])[0],
+                         [('LOC method', 1), ('err', 1)])
+        self.assertEqual(len(tp.html_rows(blocks[0])), 2)
+
+    def test_a_cline_is_not_a_row_label(self):
+        body = (r'\multirow{2}{*}{method} & \multicolumn{2}{c}{err} \\'
+                r'\cline{2-3}' '\n' r'& val & test \\')
+        rows = tp.source_rows(body)
+        self.assertTrue(tp._blank_first_cell(rows[1]))
+
+
+class SpanAndBreakArguments(unittest.TestCase):
+    def test_a_doubly_nested_multicolumn_format_is_not_a_value(self):
+        # Shor's truth table.
+        body = (r'\multicolumn{3}{|c|@{\hspace{1em}}}{INPUT}&'
+                r'\multicolumn{3}{@{\hspace{-1em}}c@{\hspace{0em}}|}{OUTPUT}\\')
+        self.assertEqual(tp.printed_numbers(body), tp.Counter())
+
+    def test_a_row_break_length_is_not_a_value(self):
+        # U-Net's `\bottomrule\\[-0.8cm]`.
+        self.assertEqual(tp.printed_numbers(r'a & 1 \\ \bottomrule\\[-0.8cm]'),
+                         tp.Counter({'1': 1}))
+
+
+class MoreLengthsAndRowEnds(unittest.TestCase):
+    def test_rules_and_struts_are_lengths(self):
+        # attention's tables.
+        self.assertEqual(tp.printed_numbers(
+            r'\rule{0pt}{2.0ex}A & 1 \\ \specialrule{1pt}{-1pt}{0pt}'),
+            tp.Counter({'1': 1}))
+
+    def test_graphic_options_are_not_values(self):
+        # Neural ODE's figure laid out as a tabular.
+        self.assertEqual(tp.printed_numbers(
+            r'\includegraphics[width=0.2\textwidth, trim=4mm 4mm 4mm 4mm]'
+            r'{imgs/resnet_0_viz.pdf} & B'), tp.Counter())
+
+    def test_tabularnewline_ends_a_row(self):
+        # GAN's table 4.
+        rows = tp.source_rows(r'a & b \tabularnewline \hline c & d \tabularnewline')
+        self.assertEqual(len(rows), 2)
+
+    def test_a_defined_column_type_with_a_width_is_one_column(self):
+        self.assertEqual(tp.colspec_columns(r'c|L{1in}|L{1in}|L{1in}|L{1in}'), 5)
+
+
+class NeverTypeset(unittest.TestCase):
+    def test_comment_environment_and_iffalse_are_skipped(self):
+        # 2609.11867 keeps an older table inside \begin{comment}.
+        tex = (r'\begin{comment}\begin{tabular}{lcc}a&b&c\\\end{tabular}'
+               r'\end{comment}\iffalse\begin{tabular}{l}x\\\end{tabular}\fi'
+               r'\begin{tabular}{lcccc}a&b&c&d&e\\\end{tabular}')
+        units = tp.tabular_units(tp._SKIPPED_RE.sub('', tex))
+        self.assertEqual([c for c, _b in units], [5])
+
+
+class ViTTableNine(unittest.TestCase):
+    """ViT's VTAB table: grey rules in the colspec, TikZ dots in the header."""
+
+    def test_nested_braces_in_a_rule_spec_are_not_columns(self):
+        spec = ('p{10pt}p{1.6cm}!{\\color{lightgray}\\vline} ccccccc'
+                '!{\\color{lightgray}\\vline}cccc')
+        self.assertEqual(tp.colspec_columns(spec), 13)
+
+    def test_tikz_coordinates_are_not_values(self):
+        body = ('& \\rotatebox{90}{\\raisebox{0.5pt}{\\tikz\\fill[natural] '
+                '(0,0) circle (.5ex);} Caltech101} \\\\ ViT & 95.3 \\\\')
+        # "Caltech101" is printed; the coordinates are not.
+        self.assertEqual(sorted(tp.printed_numbers(body)), ['101', '95.3'])
+
+
+class BoldMathDigits(unittest.TestCase):
+    """ViT's best results are `$\\mathbf{88.55}$`; pandoc prints them in
+    mathematical bold digits, and the probe called them missing."""
+
+    def test_bold_math_digits_are_the_same_number(self):
+        self.assertEqual(tp.numbers_of('\U0001D7D6\U0001D7D6.\U0001D7D3\U0001D7D3'),
+                         tp.numbers_of('88.55'))
+
+
+class CommentedOutTables(unittest.TestCase):
+    """Sentence-BERT comments a whole table out; it is not missing."""
+
+    def test_a_commented_out_tabular_is_not_counted(self):
+        import contextlib
+        import io
+        import shutil
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        flat = ('% \\begin{tabular}{|l|c|}\n%  A & 1 \\\\\n% \\end{tabular}\n'
+                '\\begin{tabular}{lc}\nA & 1 \\\\\n\\end{tabular}\n')
+        with open(os.path.join(d, 'flat.tex'), 'w', encoding='utf-8') as fh:
+            fh.write(flat)
+        with open(os.path.join(d, 'book_doc.html'), 'w', encoding='utf-8') as fh:
+            fh.write('<table><tr><td>A</td><td>1</td></tr></table>')
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            tp.probe(d)
+        self.assertIn('source tabulars: 1', out.getvalue())
+        self.assertNotIn('tabular(s) in the source', out.getvalue())
+
+
 class Colspec(unittest.TestCase):
 
     def test_star_repeat_is_expanded(self):
@@ -60,6 +199,16 @@ class PrintedNumbers(unittest.TestCase):
         nums = tp.printed_numbers(r'\multicolumn{3}{c}{48.0}')
         self.assertNotIn('3', nums)
         self.assertIn('48.0', nums)
+
+    def test_a_span_whose_format_holds_braces_is_not_a_value(self):
+        r"""2609.11801's table 6 writes `\multicolumn{7}{@{}l}{\emph{Training}}`;
+        the flat pattern missed the `@{}` and the 7 was reported missing on
+        every run."""
+        nums = tp.printed_numbers(r'\multicolumn{7}{@{}l}{\emph{Training}}\\ x & 0.5')
+        self.assertNotIn('7', nums)
+        self.assertIn('0.5', nums)
+        self.assertNotIn('2', tp.printed_numbers(
+            r'\begin{tabular}{@{}l p{2cm}@{}} a & 9'))
 
     def test_a_real_value_survives(self):
         self.assertEqual(tp.printed_numbers('a & 46.6 & 47.6')['46.6'], 1)

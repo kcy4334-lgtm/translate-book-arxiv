@@ -94,8 +94,11 @@ def _is_spacing_only(body):
 _IF_RE = re.compile(r'\\(if[a-zA-Z@]*|else|fi)(?![a-zA-Z@])')
 
 
-def _resolve_ifmmode(body):
+def _resolve_ifmmode(body, math=False):
     r"""`\ifmmode A\else B\fi` -> `B`; `\ifmmode A\fi` -> nothing.
+
+    With `math`, the other branch: `math_definitions` writes definitions
+    only for calls inside formulas, where the condition is true.
 
     Sound here and nowhere else. This module rewrites ONLY outside maths — the
     protected spans are the whole point of it — so at every site it touches the
@@ -131,7 +134,11 @@ def _resolve_ifmmode(body):
                     break
         if end is None:
             break                                   # unbalanced; refused below
-        taken = body[else_at.end():end.start()] if else_at else ''
+        if math:
+            taken = body[start + len('\\ifmmode'):
+                         (else_at or end).start()]
+        else:
+            taken = body[else_at.end():end.start()] if else_at else ''
         body = body[:start] + taken + body[end.end():]
     return body
 
@@ -578,6 +585,24 @@ def _unwrap_unresolved(body, defs):
     return body, suffix
 
 
+_INLINE_MATH_RE = re.compile(
+    r'(?<!\\)\$(?:\\.|[^$\\])*\$|(?<!\\)\\\(.*?(?<!\\)\\\)', re.DOTALL)
+
+
+def _without_math(body):
+    r"""The body with its `$...$`, `\(...\)` and `\ensuremath{...}` emptied."""
+    body = _INLINE_MATH_RE.sub('$$', body)
+    for _ in range(MAX_DEPTH):
+        m = re.search(r'\\ensuremath\s*\{', body)
+        if not m:
+            break
+        close = _group_end(body, m.end() - 1)
+        if close < 0:
+            break
+        body = body[:m.start()] + '\\ensuremath{}' + body[close:]
+    return body
+
+
 def resolve(name, defs, seen=None, depth=0):
     r"""Reduce one macro to pandoc-readable LaTeX, or None with a reason.
 
@@ -700,7 +725,12 @@ def resolve(name, defs, seen=None, depth=0):
     # refused for its layout, it hid the `\appendix` from the section
     # numbering, and a paper whose appendix prints A, B, D came out G, H, J
     # with fifteen cross-references disagreeing with the printed paper.
-    leftovers = [n for n in re.findall(r'\\([A-Za-z@]+)(?![A-Za-z])', body)
+    # A command inside the body's own formula is texmath's to read, as it is
+    # for every formula in the paper: ATLAS's `\TopSFonejet` is
+    # `\ensuremath{1.11 \pm 0.05}`, and refusing it over `\pm` left the name
+    # standing in the book eight times over.
+    leftovers = [n for n in re.findall(r'\\([A-Za-z@]+)(?![A-Za-z])',
+                                       _without_math(body))
                  if n not in _NEVER_EXPAND]
     if leftovers:
         return None, ('unresolved command(s): %s'
@@ -1098,6 +1128,11 @@ def expand_in_source(tex, sources, paper_text=None):
             i = m.end()
             continue
         args, end = taken
+        if d.arity == 0 and tex.startswith('{}', end):
+            # `\vit{}`: the empty group only keeps the space after a macro
+            # that takes no argument, and typesets nothing. Left behind it
+            # printed: ViT's headings read "Vision Transformer{} (ViT{})".
+            end += 2
         text = body
         for n, arg in enumerate(args, 1):
             # The wrapper this macro dropped was adding a stop unless the
@@ -1113,3 +1148,319 @@ def expand_in_source(tex, sources, paper_text=None):
         i = end
 
     return prefix + ''.join(out), report
+
+
+# `\let\tev=\TeV`: an alias, which `read_definitions` does not read.
+_LET_RE = re.compile(r'\\let\s*\\([A-Za-z]+)\s*=?\s*\\([A-Za-z]+)(?![A-Za-z])')
+
+
+def _math_spans(tex, defs):
+    """(start, end) of every formula in `tex`, paired as `_protected_spans` does."""
+    clean = strip_comments(tex)
+    definitions = []
+    for rx in (_NEWCOMMAND_RE, _DECLARE_RE, _DEF_RE):
+        for m in rx.finditer(clean):
+            close = _group_end(clean, m.end())
+            if close > 0:
+                definitions.append((m.start(), close))
+    spans = [(m.start(), m.end())
+             for m in _MATH_SPAN_RE.finditer(_blank(clean, definitions))]
+    spans.extend(_alias_math_spans(tex, defs))
+    return spans
+
+
+_TEXTBOX_RE = re.compile(r'\\(?:mbox|hbox|text|textrm)\s*\{')
+
+
+# A relation built by stacking two symbols in an `\halign`, the way aa.cls
+# builds `\ga` (> over ~) and `\la` (< over ~). texmath reads no `\vcenter`
+# or `\halign`, and planck's 37 uses printed as source; the stacked pair is
+# the symbol amssymb names.
+_STACKED_REL_RE = re.compile(
+    r'\\halign\s*\{[^{}]*\\cr\s*([<>])\s*\\cr\s*\\(sim|approx)\s*\\cr')
+_STACKED_REL = {('>', 'sim'): '\\gtrsim', ('<', 'sim'): '\\lesssim',
+                ('>', 'approx'): '\\gtrapprox', ('<', 'approx'): '\\lessapprox'}
+
+
+def _stacked_relation(body):
+    """The amssymb relation a stacked `\\halign` body draws, or None."""
+    m = _STACKED_REL_RE.search(body)
+    if m:
+        return _STACKED_REL.get((m.group(1), m.group(2)))
+    return _decimal_symbol(body)
+
+
+# A&A's decimal symbols: a mark set over the decimal point by measuring it
+# in a box and overlapping (`\rlap`) the point. planck's `\pdeg` prints the
+# "57.°5" of a declination; texmath reads no `\setbox` or `\rlap`, and the
+# coordinate printed as source. The mark over a point is written as the point
+# with the mark after it, which is how a plain rendering shows it.
+_DECIMAL_MARK_RE = re.compile(r'\\setbox\s*0\s*=\s*\\hbox\s*\{\s*\$?\s*'
+                              r'(\^\s*(?:\{[^{}]*\}|\\[A-Za-z]+))\s*\$?\s*\}')
+
+
+def _decimal_symbol(body):
+    """`{.}^{\\circ}` for a decimal-mark macro body, or None."""
+    if '\\rlap' not in body:
+        return None
+    m = _DECIMAL_MARK_RE.search(body)
+    return '{.}%s' % m.group(1).replace(' ', '') if m else None
+
+
+def _dollars_as_text(body):
+    r"""`\,\mu$K$` -> `\,\mu\mathrm{K}`, for a body that runs in a formula.
+
+    Inside maths a `$` pair LEAVES maths: planck's `\muK` is
+    `\ifmmode \,\mu$K$\else ...\fi`, an upright K set by stepping out of the
+    formula and back. Handed to pandoc as it is, the `$` closed the formula
+    instead, and `$\muK^2$` printed as `\ensuremath{\,\mu` and a stray `}^2`.
+    Returns None when the dollars do not pair.
+    """
+    if body.count('$') % 2:
+        return None
+    return re.sub(r'\$([^$]*)\$',
+                  lambda m: '\\mathrm{%s}' % m.group(1) if m.group(1).strip()
+                  else '', body)
+
+
+def _math_out_of_textboxes(body):
+    r"""`\mbox{fb$^{-1}$}` -> `\mbox{fb}^{-1}`, for use inside a formula.
+
+    In a formula the inner `$` closes the formula instead: higgs_atlas's
+    `$4.8\:\ifb$` reached the page as `$4.8\:\mbox{fb$` and a stray `^{-1}$`.
+    """
+    for _ in range(MAX_DEPTH):
+        hit = None
+        for m in _TEXTBOX_RE.finditer(body):
+            close = _group_end(body, m.end() - 1)
+            if close > 0 and '$' in body[m.end():close - 1]:
+                hit = (m, close)
+                break
+        if not hit:
+            return body
+        m, close = hit
+        parts = body[m.end():close - 1].split('$')
+        out = []
+        for i, part in enumerate(parts):
+            if i % 2:
+                out.append(part)                 # was maths already
+            elif part:
+                out.append('\\mbox{%s}' % part)
+        body = body[:m.start()] + ''.join(out) + body[close:]
+    return body
+
+
+def _cyclic_names(out):
+    """Names in `out` ({name: (arity, body)}) that reach themselves."""
+    calls = {n: set(re.findall(r'\\([A-Za-z]+)', b)) & set(out)
+             for n, (_a, b) in out.items()}
+    found = set()
+    for start in calls:
+        stack, seen = list(calls[start]), set()
+        while stack:
+            n = stack.pop()
+            if n == start:
+                found.add(start)
+                break
+            if n not in seen:
+                seen.add(n)
+                stack.extend(calls.get(n, ()))
+    return found
+
+
+def math_definitions(tex, sources):
+    r"""Define, for pandoc, the package macros the formulas use. Returns (tex, names).
+
+    pandoc reads the `\newcommand`s in the document and applies them inside
+    maths; a package's are never seen, because `\usepackage` is not inlined.
+    `expand_in_source` rewrites prose only, so a formula calling one kept the
+    bare name: higgs_atlas's `$8\TeV$`, `$\pt$` and `$\mH=125\,\gev$` reached
+    the HTML as TeX, 182 of them. Each such name gets a `\newcommand` in the
+    preamble, from its definition read with `\ifmmode` true (this is a
+    formula) and its kerning dropped, and a `\let` alias becomes a definition
+    of its target. A body still carrying machinery, an optional argument or a
+    name with `@` is left alone, as is any name the document defines itself.
+    """
+    own = read_definitions([s for s in sources if s[0] == 'flat.tex'])
+    shipped = [s for s in sources if s[0] != 'flat.tex']
+    defs = read_definitions(shipped)
+    lets = {}
+    for _label, text in shipped:
+        for m in _LET_RE.finditer(strip_comments(text)):
+            lets.setdefault(m.group(1), m.group(2))
+    if not defs and not lets:
+        return tex, []
+    body_at = 0
+    begin = re.search(r'\\begin\s*\{\s*document\s*\}', tex)
+    if begin:
+        body_at = begin.end()
+    used = set()
+    for start, end in _math_spans(tex, own):
+        if end > body_at:
+            used.update(re.findall(r'\\([A-Za-z]+)', tex[start:end]))
+    out = {}
+    todo = sorted(used)
+    while todo:
+        name = todo.pop()
+        if name in out or name in own:
+            continue
+        if name in lets:
+            out[name] = (0, '\\' + lets[name])
+            todo.append(lets[name])
+            continue
+        entries = defs.get(name)
+        if not entries:
+            continue
+        d = entries[0] if len(entries) == 1 else settle_by_declaration(entries)
+        if d is None or d.optional:
+            continue
+        stacked = _stacked_relation(d.body)
+        if stacked:
+            out[name] = (0, stacked)
+            continue
+        body = _GLUE_RE.sub('', _resolve_ifmmode(d.body, math=True))
+        body = _math_out_of_textboxes(body)
+        body = _dollars_as_text(body)
+        if body is None or _MACHINERY_RE.search(body) or '@' in body:
+            continue
+        called = re.findall(r'\\([A-Za-z]+)', body)
+        # `\let\etaa=\eta` and then `\def\eta{\ensuremath{\etaa}}`: the alias
+        # holds the builtin, so this is the builtin wrapped. Written out as
+        # two `\newcommand`s they call each other, and pandoc expanded them
+        # until it held 160 GB.
+        if any(lets.get(n) == name for n in called):
+            continue
+        out[name] = (d.arity, ' '.join(body.split()))
+        todo.extend(n for n in called if n in defs or n in lets)
+    # Any cycle left the same way is dropped whole; a name pandoc does not
+    # know prints, a loop never finishes.
+    for _ in range(len(out)):
+        cyclic = _cyclic_names(out)
+        if not cyclic:
+            break
+        for name in cyclic:
+            out.pop(name, None)
+    if not out:
+        return tex, []
+    lines = ['\\newcommand{\\%s}%s{%s}' % (n, '[%d]' % a if a else '', b)
+             for n, (a, b) in sorted(out.items())]
+    block = '\n'.join(lines) + '\n'
+    at = begin.start() if begin else 0
+    return tex[:at] + block + tex[at:], sorted(out)
+
+
+def _ifmmode_as_ensuremath(body):
+    r"""Each `\ifmmode A\else B\fi` in `body` -> `\ensuremath{A}`.
+
+    Or `B` when `A` is empty. `\ensuremath{A}` prints A in a formula and in
+    prose alike, which is what the conditional was there to arrange; the
+    kerning in A goes, as in `math_definitions`. Returns None when a
+    conditional does not balance.
+    """
+    for _ in range(MAX_DEPTH):
+        start = body.find('\\ifmmode')
+        if start < 0:
+            return body
+        if re.match(r'\\ifmmode[a-zA-Z@]', body[start:]):
+            return None
+        depth, else_at, end = 0, None, None
+        for m in _IF_RE.finditer(body, start):
+            kind = m.group(1)
+            if kind.startswith('if'):
+                depth += 1
+            elif kind == 'else':
+                if depth == 1 and else_at is None:
+                    else_at = m
+            else:
+                depth -= 1
+                if depth == 0:
+                    end = m
+                    break
+        if end is None:
+            return None
+        math = _dollars_as_text(_GLUE_RE.sub('', body[start + len('\\ifmmode'):
+                                                      (else_at or end).start()]).strip())
+        if math is None:
+            return None
+        text = body[else_at.end():end.start()] if else_at else ''
+        taken = '\\ensuremath{%s}' % math if math else text
+        body = body[:start] + taken + body[end.end():]
+    return body
+
+
+def mode_free_definitions(tex):
+    r"""The paper's own `\ifmmode` macros, defined for both modes. (tex, names).
+
+    `expand_in_source` writes a call in prose with the conditional false; a
+    call inside a formula is left to pandoc, which reads the definition and
+    takes the `\else` branch there too. planck defines
+    `\pann` as `\ifmmode p_{\rm ann}\else $p_{\rm ann}$\fi`, so
+    `$\pann < 2.1$` closed its formula before the `<`, and pandoc stopped the
+    whole conversion at "unexpected <". Rewritten as `\ensuremath{...}`, the
+    definition is right wherever pandoc applies it.
+    """
+    # The whole file, not the preamble: planck defines `\pann` in its body,
+    # just before the section that uses it.
+    clean = strip_comments(tex)
+    edits, names = [], []
+    for rx in (_NEWCOMMAND_RE, _DECLARE_RE, _DEF_RE):
+        for m in rx.finditer(clean):
+            close = _group_end(clean, m.end())
+            if close < 0:
+                continue
+            body = clean[m.end() + 1:close - 1]
+            if '\\ifmmode' not in body or '#' in body:
+                continue
+            symbol = _decimal_symbol(body)
+            fixed = ('\\ensuremath{%s}' % symbol if symbol
+                     else _ifmmode_as_ensuremath(body))
+            if fixed is None or fixed == body:
+                continue
+            # `strip_comments` keeps offsets, so the span is the same in
+            # `tex`; a comment inside the body goes with the rewrite.
+            edits.append((m.end() + 1, close - 1, fixed))
+            names.append(m.group(1) or m.group(2))
+    for start, stop, fixed in sorted(edits, reverse=True):
+        tex = tex[:start] + fixed + tex[stop:]
+    return tex, sorted(set(names))
+
+
+# Symbols a font package defines and an arXiv tarball never ships, because the
+# package comes with every TeX installation. Read from the packages' symbol
+# tables, not guessed: txfonts and pxfonts give `\varg`, `\varv`, `\varw` and
+# `\vary`, letter shapes that only differ in the glyph -- the letter itself.
+_PACKAGE_SYMBOLS = {
+    ('txfonts', 'pxfonts'): {'varg': 'g', 'varv': 'v', 'varw': 'w',
+                             'vary': 'y'},
+}
+
+
+def package_symbol_definitions(tex):
+    r"""Define the font-package symbols a paper uses. (tex, names).
+
+    planck loads txfonts and writes $\langle\sigma \varv\rangle$, the
+    annihilation cross-section, six times; no file in the tarball defines
+    `\varv`, so every one of those formulas printed as source.
+    """
+    clean = strip_comments(tex)
+    begin = re.search(r'\\begin\s*\{\s*document\s*\}', tex)
+    at = begin.start() if begin else 0
+    loaded = set()
+    for m in re.finditer(r'\\usepackage\s*(?:\[[^\]]*\])?\s*\{([^}]*)\}',
+                         clean[:at] if begin else clean):
+        loaded.update(p.strip() for p in m.group(1).split(','))
+    lines, names = [], []
+    for packages, symbols in _PACKAGE_SYMBOLS.items():
+        if not loaded.intersection(packages):
+            continue
+        for name, glyph in sorted(symbols.items()):
+            if not re.search(r'\\%s(?![A-Za-z])' % name, clean[at:]):
+                continue
+            if re.search(r'\\(?:(?:re)?newcommand|providecommand|def)\s*\{?\\%s'
+                         r'(?![A-Za-z])' % name, clean):
+                continue
+            lines.append('\\newcommand{\\%s}{%s}' % (name, glyph))
+            names.append(name)
+    if not lines:
+        return tex, []
+    return tex[:at] + '\n'.join(lines) + '\n' + tex[at:], names

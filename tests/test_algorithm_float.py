@@ -49,6 +49,32 @@ CAMEL = r"""\begin{algorithm}[t]\caption{SINQ normalisation.}
 \end{algorithm}"""
 
 
+class MathEdgeTests(unittest.TestCase):
+    r"""VAE writes `\State $\bX^M \gets $ Random minibatch of $M$ datapoints`.
+    A `$` with a space before it does not close in markdown, so the math ran
+    on through the words to the next dollar and printed as TeX."""
+
+    def test_the_space_inside_the_dollars_goes(self):
+        out = af._clean_argument(r'$\bX^M \gets $ Random minibatch of $M$')
+        self.assertEqual(out, r'$\bX^M \gets$ Random minibatch of $M$')
+
+    def test_a_tie_is_a_space(self):
+        """VAE's "section~2.3" and "Adagrad~(DHS10)" printed the tilde."""
+        self.assertEqual(af._clean_argument('SGD or Adagrad~(DHS10) and $a~b$'),
+                         'SGD or Adagrad (DHS10) and $a~b$')
+
+    def test_the_caption_is_cleaned_too(self):
+        tex = ('\\begin{algorithm}\\caption{Either estimator in section~2.3 '
+               'works, \\textbf{really}.}\\begin{algorithmic}\\State $x$'
+               '\\end{algorithmic}\\end{algorithm}')
+        md = af.algorithm_to_markdown(tex, 1)
+        self.assertIn('Either estimator in section 2.3 works, **really**.', md)
+
+    def test_an_escaped_dollar_is_not_math(self):
+        self.assertEqual(af._clean_argument(r'costs \$ 5 and $ x $'),
+                         r'costs \$ 5 and $x$')
+
+
 class ParseTests(unittest.TestCase):
     def test_uppercase_macros_are_understood(self):
         io_lines, steps = af.parse_body(UPPER)
@@ -101,6 +127,35 @@ class ParseTests(unittest.TestCase):
     def test_whole_line_latex_comments_are_dropped(self):
         markdown = af.algorithm_to_markdown(CAMEL, 1, 'en')
         self.assertNotIn('Initialization', markdown)
+
+    def test_bold_keywords_written_by_hand_survive(self):
+        r"""2609.11801 writes its early exit and its return as `\State
+        \textbf{if} ... \textbf{then break}` and `\State \textbf{return} ...`.
+        Left as LaTeX in the markdown, pandoc dropped them from the HTML and
+        the book printed a bare condition and a bare `D̂`."""
+        tex = (r'\begin{algorithm}\caption{Training}\begin{algorithmic}[1]'
+               '\n' r'\State \textbf{if} $\hat{\bf q}>1/2$ \textbf{then break}'
+               '\n' r'\State \textbf{return}  $\hat{D}$'
+               '\n' r'\State see \emph{the \textbf{note}} and \texttt{x\_1}'
+               '\n' r'\State $\textbf{v} = \text{a} + \$5$'
+               '\n' r'\end{algorithmic}\end{algorithm}')
+        lines = [line for _d, line in af.parse_body(tex)[1]]
+        self.assertEqual(lines[0], r'**if** $\hat{\bf q}>1/2$ **then break**')
+        self.assertEqual(lines[1], r'**return** $\hat{D}$')
+        self.assertEqual(lines[2], r'see *the **note*** and `x_1`')
+        self.assertEqual(lines[3], r'$\textbf{v} = \text{a} + \$5$')
+
+    def test_a_function_prints_its_parameters_in_parentheses(self):
+        tex = (r'\begin{algorithm}\caption{c}\begin{algorithmic}'
+               '\n' r'\Function{\textnormal{aug\_dynamics}}{$[\mathbf{z}(t)], t$}: \Comment{Define}'
+               '\n' r'\State \textbf{return} $f$'
+               '\n' r'\EndFunction'
+               '\n' r'\end{algorithmic}\end{algorithm}')
+        lines = [line for _d, line in af.parse_body(tex)[1]]
+        self.assertEqual(lines[0],
+                         r'**function** aug\_dynamics($[\mathbf{z}(t)], t$): *▷ Define*'
+                         .replace(': *', ':  *'))
+        self.assertNotIn('{', lines[0].split('$')[0])
 
     def test_an_escaped_percent_is_not_a_comment(self):
         tex = (r'\begin{algorithm}\caption{c}\begin{algorithmic}'
@@ -212,6 +267,16 @@ class FidelityTests(unittest.TestCase):
         html = '<p>Adaptive rounding.</p>'
         self.assertEqual(af.check_latex_float_fidelity(md, html), [])
 
+    def test_a_dash_pandoc_typeset_is_the_same_dash(self):
+        """2609.11716: "model--dataset" in the source, "model–dataset" on
+        the page; the table was there and the build refused."""
+        md = ('\\begin{table}\\caption{Values are macro-averaged over the '
+              'evaluated model--dataset settings.}\\begin{tabular}{c}1'
+              '\\end{tabular}\\end{table}\n')
+        html = ('<table><caption>Values are macro-averaged over the evaluated '
+                'model–dataset settings.</caption></table>')
+        self.assertEqual(af.check_latex_float_fidelity(md, html), [])
+
     def test_wrapping_and_tags_do_not_look_like_loss(self):
         md = 'text\n\n%s\n' % UPPER
         html = '<p>Adaptive\n  <em>rounding.</em></p>'
@@ -236,6 +301,15 @@ class FidelityTests(unittest.TestCase):
         md = ('\\begin{table}\n\\caption{Dettmers \\& Zettlemoyer results}\n'
               '\\begin{tabular}{ll}a & b\\\\\\end{tabular}\n\\end{table}')
         html = '<table><caption>Dettmers &amp; Zettlemoyer results</caption></table>'
+        self.assertEqual(af.check_latex_float_fidelity(md, html), [])
+
+    def test_a_thin_space_is_a_space(self):
+        # planck: `$217$\,GHz and different point source masks`.
+        md = ('\\begin{table}\n\\caption{coverage at $217$\\,GHz and different '
+              'point source masks, as discussed in the text}\n'
+              '\\begin{tabular}{ll}a & b\\\\\\end{tabular}\n\\end{table}')
+        html = ('<table><caption>coverage at <math>217</math> GHz and different '
+                'point source masks, as discussed in the text</caption></table>')
         self.assertEqual(af.check_latex_float_fidelity(md, html), [])
 
     def test_a_bare_ampersand_is_still_a_separator(self):

@@ -55,6 +55,11 @@ SHAPES = (
     ('cross-reference label', re.compile(
         r'\((?:tab|fig|eq|sec|alg|app|thm|lem|def|prop|table|figure)'
         r'[:.\-][A-Za-z0-9_:.\-]+\)')),
+    # What pandoc prints for a `\cref` it could not resolve: PaLM's table
+    # captions said "corresponding to [fig:contd_training_results]".
+    ('cross-reference key', re.compile(
+        r'\[(?:tab|fig|eq|sec|alg|app|thm|lem|def|prop|table|figure)'
+        r'[:.\-][A-Za-z0-9_:.\-]+\]')),
     ('citation key', re.compile(r'\[@[A-Za-z0-9_:.\-]+\]')),
     ('fence', re.compile(r'(?<![:\w]):{3,}(?![:\w])')),
     ('unresolved reference', re.compile(r'\?\?')),
@@ -75,7 +80,13 @@ URL_RE = re.compile(r'^(?:https?://|www\.|doi:|arXiv:)', re.IGNORECASE)
 # A column separator that escaped from a table never matches, because a
 # separator is written BARE -- which is the whole difference between the two,
 # and the source is the only place it is still visible.
-ESCAPABLE = '&%#_$'
+#
+# `{` and `}` too: a set written `\{16, 32\}` prints its braces, and ViT's
+# "ViT-B/{16,32}" and VAE's "{0.01, 0.02, 0.1}" are the papers' own notation.
+ESCAPABLE = '&%#_${}'
+# The letters MathML prints a formula in (𝒛, 𝜽, 𝝓). A `|` beside them is the
+# formula's own bar: VAE's KL divergence `D_KL(q || p)` in a heading.
+MATH_LETTERS_RE = re.compile('[\U0001D400-\U0001D7FF]')
 
 
 def source_tex(temp_dir):
@@ -88,7 +99,22 @@ def source_tex(temp_dir):
 
 def written_as_literal(token, source):
     """Does the source spell this token with LaTeX escapes?"""
-    if not source or not any(c in ESCAPABLE for c in token):
+    if not source:
+        return False
+    # A backslash the paper prints, written `{\textbackslash}`: gpt3 quotes a
+    # scraped "(\displaystyle N=mg)" in a dataset example, and the PDF shows it.
+    if '\\' in token and set(token) & SYNTAX <= {'\\'}:
+        spelled = r'(?:\{\\textbackslash\}|\\textbackslash\s*(?:\{\})?)'.join(
+            re.escape(part) for part in token.split('\\'))
+        if re.search(spelled, source):
+            return True
+    # A tilde the paper prints, written `\~{}`: planck's reference to
+    # "Reionization with z˜6 Quasars".
+    if '~' in token and set(token) & SYNTAX <= {'~'}:
+        spelled = r'\\~\s*(?:\{\})?'.join(re.escape(p) for p in token.split('~'))
+        if re.search(spelled, source):
+            return True
+    if not any(c in ESCAPABLE for c in token):
         return False
     # Any OTHER syntax character means this is not simply an escaped word.
     if any(c in SYNTAX and c not in ESCAPABLE for c in token):
@@ -112,10 +138,41 @@ def candidates(text, source=''):
         if not token or len(token) < 2 or URL_RE.match(token):
             continue
         if set(token) & SYNTAX and not written_as_literal(token, source):
+            if set(token) & SYNTAX <= {'|'} and MATH_LETTERS_RE.search(token):
+                continue
+            # "~65 hours" is "about 65": Sentence-BERT's `\texttildelow`.
+            # A tie that leaked sits after a word, not before a number.
+            if re.match(r'~[\d.]+[%A-Za-z가-힣]*$', token):
+                continue
+            # "<0.1%" is "under 0.1%": PaLM's language shares. A tag that
+            # leaked opens with a letter, `!` or `/`, never a digit.
+            if re.match(r'[<>]=?[\d.]+%?$', token):
+                continue
             found[token] += 1
     for _label, pattern in SHAPES:
         for m in pattern.finditer(text):
             found[m.group(0)] += 1
+    return found
+
+
+# Code is excluded above because a listing may quote LaTeX. A code span that
+# OPENS with a colour or size command is not a quotation, though: it is a
+# style pandoc could not apply, printed. gpt3's prompts showed `\color{gray}`
+# sixteen times in monospace and this probe, reading around code, passed.
+_CODE_SPAN_RE = re.compile(r'<code>(.*?)</code>', re.S)
+_STYLE_HEAD_RE = re.compile(
+    r'^\s*(\\(?:color|textcolor|footnotesize|small|scriptsize|tiny|normalsize'
+    r'|large|Large|LARGE|huge|Huge|bfseries|itshape|ttfamily)(?![A-Za-z])'
+    r'(?:\{[^{}]*\})?)')
+
+
+def styled_code(html):
+    """Style commands printed at the head of a code span. token -> count."""
+    found = Counter()
+    for m in _CODE_SPAN_RE.finditer(html):
+        head = _STYLE_HEAD_RE.match(html_lib.unescape(m.group(1)))
+        if head:
+            found[head.group(1)] += 1
     return found
 
 
@@ -126,6 +183,7 @@ def probe(temp_dir, strict=False, show_all=False):
         return 1
     html = io.open(path, encoding='utf-8', errors='replace').read()
     found = candidates(visible(html), source_tex(temp_dir))
+    found.update(styled_code(html))
 
     total = sum(found.values())
     print('tokens carrying markup syntax: %d (%d distinct)'

@@ -13,6 +13,7 @@ build or a test reaches for.
 import os
 import re
 import subprocess
+import unicodedata
 
 from build_common import (
     _FONTSIZE_RE, _balanced_group, resolve_pandoc, strip_tex_comments,
@@ -228,7 +229,19 @@ _SPACING_INLINE_RE = re.compile(
 # A literal [word] that pandoc escaped as \[word\]; the markdown reader then
 # reads \[...\] as DISPLAY MATH under tex_math_single_backslash and renders it
 # in math italic. Only unescaped when the content is plainly not math.
-_ESCAPED_BRACKET_RE = re.compile(r'\\\[([^\\\]$]{1,40}?)\\\]')
+#
+# Up to a citation list's length, not 40 characters: Shor's
+# `\[Teich et al. 1988, Lloyd 1993, ..., Chuang and Yamomoto 1995\]` stayed
+# display maths, and since equation numbers are assigned to display formulas
+# in order, every number after it landed one formula late.
+#
+# An inline formula may stand inside: PaLM's `[en/es/ru/tr/vi $\rightarrow$
+# en]`. pandoc writes every formula with dollars, so a `$` inside `\[..\]`
+# means the brackets are text; read as display maths, the line printed
+# `$$en/es/ru/tr/vi $\rightarrow$ en$$`.
+_ESCAPED_BRACKET_RE = re.compile(
+    r'\\\[((?:[^\\\]$\n]|\$[^$\n]{1,80}\$){1,400}?)\\\]')
+_INLINE_MATH_RE = re.compile(r'\$[^$\n]{1,80}\$')
 
 
 # `\subcaption{Cayley SGD.}` labels one panel of a multi-panel float.
@@ -279,8 +292,10 @@ def _drop_latex_commands(text, names, stats):
 # not cosmetic padding. Shor writes `{\rm \ (mod\ }n`, and trimming that last
 # space welded the backslash to what followed — `\n`, a control sequence no
 # renderer knows — so 77 formulas in one paper printed as source.
+# No space is needed when a non-letter follows: planck's `{\rm(defect)}`.
 _OLD_FONT_RE = re.compile(
-    r'\{\s*\\(rm|bf|it|sf|tt|sc|cal)\s+([^{}]*?)(?<!\\)\s*\}')
+    r'\{\s*\\(rm|bf|it|sf|tt|sc|cal)(?:\s+|(?=[^A-Za-z\s{}]))'
+    r'([^{}]*?)(?<!\\)\s*\}')
 _OLD_FONT_MAP = {'rm': 'mathrm', 'bf': 'mathbf', 'it': 'mathit',
                  'sf': 'mathsf', 'tt': 'mathtt', 'sc': 'mathrm',
                  'cal': 'mathcal'}
@@ -296,6 +311,8 @@ _OLD_FONT_CALL_RE = re.compile(r'\\(rm|bf|it|sf|tt|sc|cal)\s*(?=\{)')
 # without braces, so the same substitution works here.
 _OLD_FONT_BARE_RE = re.compile(
     r'\\(rm|bf|it|sf|tt|sc|cal)(?=\s+[^\s{])')
+_OLD_FONT_BEFORE_FONT_RE = re.compile(
+    r'\\(?:rm|bf|it|sf|tt|sc|cal)\s+(?=\\math(?:rm|bf|it|sf|tt|cal)\s*\{)')
 
 # `\textsc` is the OTHER half of the problem, and it must be treated
 # differently: in text mode it is correct LaTeX and pandoc renders small caps,
@@ -389,10 +406,18 @@ _BARE_ACCENT_RE = re.compile(
 # `\linebreak[3]` and friends carry an OPTIONAL argument, so the bracket has to
 # go with the command; left behind, `[3]` prints as text in the middle of a
 # formula. They are line-breaking hints with no content, like the rest here.
+#
+# Not `\nonumber`, though, and `\notag` is not deleted but spelled
+# `\nonumber`: texmath reads `\nonumber` (only `\notag` costs the formula),
+# and the equation counters downstream read it to know which rows take no
+# number. Deleted, every row of VAE's aligns took one, and the book printed
+# 35 numbers where the paper prints 24, its references pointing at the
+# wrong equations.
 _MATH_DIRECTIVE_RE = re.compile(
-    r'\\(?:qedhere|notag|nonumber|allowdisplaybreaks|displaybreak'
+    r'\\(?:qedhere|allowdisplaybreaks|displaybreak'
     r'|linebreak|nolinebreak|newline|pagebreak|nopagebreak)'
     r'(?![A-Za-z])\s*(?:\[[^\]\n]*\]\s*)?')
+_NOTAG_RE = re.compile(r'\\notag(?![A-Za-z])')
 
 
 # `\mathrm{event at time $t$}` -- inside a text-mode argument the author
@@ -643,6 +668,65 @@ def expand_math_macros(md_text, temp_dir):
     return _INLINE_MATH_SPAN_RE.sub(on_span, md_text), hits[0]
 
 
+# Wrappers texmath refuses a whole formula over, whose argument is the
+# content: `\textcolor{c}{X}` and `\smash[t]{X}` keep `{X}`.
+_TEXTCOLOR_HEAD_RE = re.compile(
+    r'\\(?:textcolor\s*(?:\[[^\]]*\])?\s*\{[^{}]*\}|smash\s*(?:\[[tb]\])?)'
+    r'\s*(?=\{)')
+_COLOR_SWITCH_RE = re.compile(r'\\color\s*(?:\[[^\]]*\])?\s*\{[^{}]*\}\s*')
+# `\text{\rm(exact)}`: an old font switch inside text it cannot read.
+_TEXT_RM_RE = re.compile(r'(\\text\s*\{)\s*\\(?:rm|normalfont)\b\s*')
+# `\verb|np.random.pareto|`: verbatim is a text-mode command. In a formula
+# texmath reads `\texttt`, with an underscore escaped so it stays one.
+_VERB_IN_MATH_RE = re.compile(r'\\verb\*?([^A-Za-z\s])(.*?)\1')
+# `$^{\emph{b}}$`, PaLM's footnote letters in a table: `\emph` is text mode;
+# in a formula texmath reads `\textit`.
+_EMPH_IN_MATH_RE = re.compile(r'\\emph(?=\s*\{)')
+
+
+def drop_math_colour(md_text):
+    r"""What texmath refuses a formula over, taken out. Returns (text, n).
+
+    texmath has no reader for `\textcolor` and refuses the whole formula:
+    2609.11716 colours each term of its decomposition, and 52 of its formulas
+    printed as raw TeX. `\color{c}` it reads but drops the colour, and fails
+    outright when a `\boldsymbol` or `\bm` follows it, which is how the same
+    paper writes its other twelve. `\textcolor{c}{X}` keeps `{X}` and
+    `\color{c}` goes: a formula in black is still a formula. `\smash` (a
+    height adjustment) and a `\rm` inside `\text{}` failed the same way in
+    the same paper.
+    """
+    count = [0]
+
+    def fix_span(m):
+        span = m.group(0)
+        span, n = _COLOR_SWITCH_RE.subn('', span)
+        count[0] += n
+        span, n = _TEXT_RM_RE.subn(r'\1', span)
+        count[0] += n
+        span, n = _EMPH_IN_MATH_RE.subn(r'\\textit', span)
+        count[0] += n
+        span, n = _VERB_IN_MATH_RE.subn(
+            lambda v: '\\texttt{%s}' % re.sub(r'(?<!\\)([_%&#$])', r'\\\1',
+                                              v.group(2)), span)
+        count[0] += n
+        out, cursor = [], 0
+        for head in _TEXTCOLOR_HEAD_RE.finditer(span):
+            if head.start() < cursor:
+                continue
+            close = _balanced_group(span, head.end())
+            if close < 0:
+                continue
+            out.append(span[cursor:head.start()])
+            out.append('{%s}' % span[head.end() + 1:close - 1])
+            cursor = close
+            count[0] += 1
+        out.append(span[cursor:])
+        return ''.join(out)
+
+    return _INLINE_MATH_SPAN_RE.sub(fix_span, md_text), count[0]
+
+
 def unwrap_text_boxed_math_fonts(md_text):
     r"""`\text{\mathtt{X}}` -> `\mathtt{X}`. Returns (text, count).
 
@@ -692,6 +776,7 @@ def rewrite_text_fonts_in_math(md_text):
         span, dropped = _drop_balanced_command(span, _VPHANTOM_HEAD_RE)
         count[0] += dropped
         span = _MATH_DIRECTIVE_RE.sub(drop, span)
+        span = _NOTAG_RE.sub(r'\\nonumber', span)
 
         def to_iterated(_inner):
             count[0] += 1
@@ -726,11 +811,15 @@ _RAW_TABLE_RE = re.compile(
     r'\\begin\{(?P<tenv>table\*?|tabular\*?|tabularx|longtable)\}'
     r'.*?\\end\{(?P=tenv)\}', re.DOTALL)
 # Math inside such a table, which is still math and still has to be modernised.
+# One line break is allowed inside an inline formula, never a blank line: a
+# caption wraps its source lines, and planck's `${\rm Y}1\times` / `{\rm Y}2$`
+# was left with its `{\rm ..}` because the formula was never found. `\\[` is
+# a line break with spacing, not a display.
 _MATH_REGION_RE = re.compile(
     r'(?<!\\)\$\$.+?(?<!\\)\$\$'
-    r'|(?<!\\)\$(?:\\.|[^$\\\n])+?(?<!\\)\$'
-    r'|\\\(.+?\\\)'
-    r'|\\\[.+?\\\]'
+    r'|(?<!\\)\$(?:\\.|[^$\\\n]|\n(?![ \t]*\n))+?(?<!\\)\$'
+    r'|(?<!\\)\\\(.+?(?<!\\)\\\)'
+    r'|(?<!\\)\\\[.+?(?<!\\)\\\]'
     r'|\\begin\{(?P<menv>equation|align|alignat|flalign|gather|multline'
     r'|eqnarray|displaymath|math)\*?\}.+?\\end\{(?P=menv)\*?\}',
     re.DOTALL)
@@ -758,6 +847,211 @@ _ACCENT_ON_COMMAND_RE = re.compile(
     r'\\(' + '|'.join(_MATH_ACCENTS) + r')\s*'
     r'(\\(?:' + '|'.join(_MATH_STYLES) + r')'
     r'\{(?:[^{}]|\{[^{}]*\})*\})')
+
+
+_BOXED_MATH_RE = re.compile(r'\\(?:mbox|hbox|text)\s*\{\s*\\ensuremath\s*\{')
+
+
+def _unbox_math(span):
+    r"""`\mbox{\ensuremath{X}}` inside a formula -> `X`.
+
+    A text box holding only a formula is that formula. texmath reads neither
+    layer: higgs_atlas states its mass, `126.0 \pm 0.4 (stat) \pm 0.4 (sys)
+    GeV`, twice that way and both printed as source.
+    """
+    for _ in range(8):
+        m = _BOXED_MATH_RE.search(span)
+        if not m:
+            break
+        inner_close = _balanced_group(span, m.end() - 1)
+        if inner_close < 0:
+            break
+        rest = re.match(r'\s*\}', span[inner_close:])
+        if not rest:
+            break
+        span = (span[:m.start()] + span[m.end():inner_close - 1]
+                + span[inner_close + rest.end():])
+    # The same box around a maths font group: planck's `\twoonesig` sets its
+    # label as `\mbox{\text{..}}`, which pandoc hands on as
+    # `\mbox{\mathrm{..}}`, and texmath refused all ten such equations.
+    for _ in range(8):
+        m = _BOXED_MATHFONT_RE.search(span)
+        if not m:
+            break
+        inner_close = _balanced_group(span, m.end() - 1)
+        if inner_close < 0:
+            break
+        rest = re.match(r'\s*\}', span[inner_close:])
+        if not rest:
+            break
+        head = m.group(1)
+        span = (span[:m.start()] + head + span[m.end() - 1:inner_close]
+                + span[inner_close + rest.end():])
+    return _mixed_boxes(span)
+
+
+_BOXED_MATHFONT_RE = re.compile(
+    r'\\(?:mbox|hbox)\s*\{\s*(\\math(?:rm|it|bf|sf|tt))\s*\{')
+_MIXED_BOX_RE = re.compile(r'\\(mbox|hbox|text|mathrm)\s*\{')
+_MATH_FONT_CALL_RE = re.compile(r'\\math(?:rm|it|bf|sf|tt|cal)\s*\{')
+
+
+def _mixed_boxes(span):
+    r"""A text box in a formula that holds formula parts, split into runs.
+
+    planck's `\twotwosig` writes `\mbox{95\%, \text{\planckTT}}`, and pandoc
+    hands the inner text on as maths fonts: `\mbox{95\%, \mathrm{\mathit{
+    Planck}..}}`. Its `\onesig` puts `$\Delta N_\mathrm{eff}=0.39$` inside
+    `\text{}`, which arrives as a `\mathrm{...}` holding dollars. texmath
+    reads neither. The text runs become `\text{...}` and the formula parts
+    stand beside them, as `math_tabulars` does for a table cell.
+    """
+    import math_tabulars
+    out, cursor = [], 0
+    for m in _MIXED_BOX_RE.finditer(span):
+        if m.start() < cursor:
+            continue
+        close = _balanced_group(span, m.end() - 1)
+        if close < 0:
+            continue
+        inner = span[m.end():close - 1]
+        if m.group(1) == 'mathrm':
+            mixed = '$' in inner
+        else:
+            mixed = '$' in inner or bool(_MATH_FONT_CALL_RE.search(inner))
+        if not mixed or inner.count('$') % 2:
+            continue
+        out.append(span[cursor:m.start()])
+        if m.group(1) == 'mathrm':
+            # Upright text stays upright: only the dollars come out.
+            parts = re.split(r'(?<!\\)\$', inner)
+            out.append(''.join(p if i % 2 else ('\\mathrm{%s}' % p if p.strip()
+                                                 else '')
+                               for i, p in enumerate(parts)))
+        else:
+            out.append(math_tabulars._cell_as_math(inner))
+        cursor = close
+    out.append(span[cursor:])
+    return ''.join(out)
+
+
+# Plain TeX inside a formula that texmath has no reader for. Each is rewritten
+# to the LaTeX form that typesets the same; planck, written to A&A's class,
+# lost eighteen formulas to these three.
+_OVER_RE = re.compile(r'\\over(?![A-Za-z])')
+_MATHCHOICE_RE = re.compile(r'\\mathchoice\s*(?=\{)')
+_BOLDMATH_RE = re.compile(r'\\boldmath(?![A-Za-z])\s*')
+_OPENERS_RE = re.compile(
+    r'\\left(?![A-Za-z])\s*(?:\\[A-Za-z]+|\\.|.)'
+    r'|\\right(?![A-Za-z])\s*(?:\\[A-Za-z]+|\\.|.)'
+    r'|\\begin\s*\{[^}]*\}|\\end\s*\{[^}]*\}|\\\\|\\.|[{}&$]')
+
+
+def _group_bounds(span, at):
+    """(start, end) of the innermost group around `at`: a brace group, a
+    `\\left..\\right` pair, or a cell of the formula."""
+    tokens = [(m.start(), m.end(), m.group(0)) for m in _OPENERS_RE.finditer(span)]
+    depth, start = 0, 0
+    for s, e, tok in reversed([t for t in tokens if t[0] < at]):
+        if tok == '}' or tok.startswith('\\right') or tok.startswith('\\end'):
+            depth += 1
+        elif tok == '{' or tok.startswith('\\left') or tok.startswith('\\begin'):
+            if depth == 0:
+                start = e
+                break
+            depth -= 1
+        elif depth == 0 and tok in ('&', '\\\\', '$'):
+            start = e
+            break
+    depth, end = 0, len(span)
+    for s, e, tok in [t for t in tokens if t[0] >= at]:
+        if tok == '{' or tok.startswith('\\left') or tok.startswith('\\begin'):
+            depth += 1
+        elif tok == '}' or tok.startswith('\\right') or tok.startswith('\\end'):
+            if depth == 0:
+                end = s
+                break
+            depth -= 1
+        elif depth == 0 and tok in ('&', '\\\\', '$'):
+            end = s
+            break
+    return start, end
+
+
+_TEXT_SWITCH_RE = re.compile(
+    r'\\text\s*\{(?=[^{}]*\\(?:bfseries|itshape)(?![A-Za-z]))')
+_TEXT_LETTERS = {'o': 'ø', 'O': 'Ø', 'aa': 'å', 'AA': 'Å', 'ae': 'æ',
+                 'AE': 'Æ', 'oe': 'œ', 'OE': 'Œ', 'ss': 'ß'}
+_TEXT_LETTER_RE = re.compile(r'\\(%s)(?![A-Za-z])'
+                             % '|'.join(sorted(_TEXT_LETTERS, key=len, reverse=True)))
+
+
+def _plain_tex_math(span):
+    r"""`{a \over b}` -> `{\frac{a}{b}}`; `\mathchoice{A}{B}{C}{D}` -> `A`;
+    `\boldmath X` -> `\boldsymbol{X}` to the end of its group.
+
+    Also a letter command and a stray line break. planck writes
+    `M$\o$ller`, which TeX sets as Møller; texmath has no `\o`. And
+    `$400\\,{\rm deg}^2$`: a `\\` in an inline formula holds no rows, the
+    page shows the comma after it, and texmath refused the formula.
+    """
+    span = _TEXT_LETTER_RE.sub(lambda m: '\\text{%s}' % _TEXT_LETTERS[m.group(1)],
+                               span)
+    # A font switch inside `\text{}`: 2609.11716 labels its underbraces
+    # `\text{\bfseries relative additional error ...}`, texmath reads no
+    # `\bfseries`, and the paper's central decomposition printed as source.
+    for _ in range(16):
+        m = _TEXT_SWITCH_RE.search(span)
+        if not m:
+            break
+        close = _balanced_group(span, m.end() - 1)
+        if close < 0:
+            break
+        inner = span[m.end():close - 1]
+        switch = re.search(r'\\(bfseries|itshape)(?![A-Za-z])', inner).group(1)
+        inner = re.sub(r'\\(?:bfseries|itshape)(?![A-Za-z])\s*', '', inner)
+        span = (span[:m.start()]
+                + '\\%s{%s}' % ('textbf' if switch == 'bfseries' else 'textit',
+                                inner)
+                + span[close:])
+    if not span.startswith('$$') and span.startswith('$') and '\\\\' in span \
+            and not re.search(r'\\begin\{', span):
+        span = re.sub(r'(?<!\\)\\\\(?!\\)', ' ', span)
+    for _ in range(64):
+        m = _MATHCHOICE_RE.search(span)
+        if not m:
+            break
+        first = _balanced_group(span, m.end())
+        if first < 0:
+            break
+        stop, args = first, 1
+        while args < 4:
+            nxt = re.match(r'\s*\{', span[stop:])
+            if not nxt:
+                break
+            close = _balanced_group(span, stop + nxt.end() - 1)
+            if close < 0:
+                break
+            stop, args = close, args + 1
+        if args != 4:
+            break
+        span = span[:m.start()] + span[m.end() + 1:first - 1] + span[stop:]
+    for _ in range(64):
+        m = _BOLDMATH_RE.search(span)
+        if not m:
+            break
+        _start, end = _group_bounds(span, m.start())
+        body = re.sub(r'^\\(?:displaystyle|textstyle)(?![A-Za-z])\s*', '',
+                      span[m.end():end])
+        span = span[:m.start()] + '\\boldsymbol{%s}' % body.strip() + span[end:]
+    for _ in range(64):
+        m = _OVER_RE.search(span)
+        if not m:
+            break
+        start, end = _group_bounds(span, m.start())
+        num, den = span[start:m.start()].strip(), span[m.end():end].strip()
+        span = span[:start] + '\\frac{%s}{%s}' % (num, den) + span[end:]
+    return span
 
 
 def normalize_math_commands(md_text):
@@ -806,6 +1100,10 @@ def normalize_math_commands(md_text):
         # `{\rm x}` would have its command rewritten before the group rule
         # could see the shape it matches on.
         text = _OLD_FONT_CALL_RE.sub(rewrite_call, text)
+        # A bare switch in front of a font command already set does nothing:
+        # higgs_atlas writes `\sigma_{i, \rm {\rm SM}}`, the group became
+        # `\mathrm{SM}`, and the bare rule below made it `\mathrm \mathrm{SM}`.
+        text = _OLD_FONT_BEFORE_FONT_RE.sub('', text)
         # Last, the bare switch with no group either side. It has to run after
         # both, or it would rewrite the command inside `{\rm x}` before the
         # group rule could recognise that shape.
@@ -817,6 +1115,17 @@ def normalize_math_commands(md_text):
         text, braced = _ACCENT_ON_COMMAND_RE.subn(
             lambda m: '\\%s{%s}' % (m.group(1), m.group(2)), text)
         stats['accents'] += braced
+        # `\-` is a discretionary hyphen and prints nothing; texmath has no
+        # reader for it and refused higgs_atlas's `$100{\--}160$`. Inside
+        # formulas only: in markdown prose `\-` is an escaped hyphen.
+        text = _INLINE_MATH_SPAN_RE.sub(
+            lambda m: _unbox_math(_plain_tex_math(
+                re.sub(r'(?<!\\)\\-', '', m.group(0)))), text)
+        # A formula that is nothing but a letter command, set inside a word:
+        # planck's `M$\o$ller`. The span rule above will not open a formula
+        # after a letter (that keeps prices out of maths), so it is read here.
+        text = re.sub(r'(?<!\\)\$\\(%s)\$' % '|'.join(_TEXT_LETTERS),
+                      lambda m: _TEXT_LETTERS[m.group(1)], text)
         return text
 
     held = sorted([(m.start(), m.end(), 'code')
@@ -875,7 +1184,11 @@ def rewrite_subcaptions(md_text, stats):
 
 
 _FOOTNOTE_DEF_RE = re.compile(r'(?m)^\[\^([^\]\s]+)\]:[ \t]*')
-_FOOTNOTE_REF_RE = re.compile(r'\[\^([^\]\s]+)\](?!:)')
+# A reference is any `[^x]` but a definition, and a definition opens a line.
+# A colon after it proves nothing mid-sentence: VAE writes "a diagonal
+# covariance structure[^2]: $$...", its note was taken for unreferenced and
+# moved to the title page, and the marker printed as `[^2]`.
+_FOOTNOTE_REF_RE = re.compile(r'(?m)(?<!^)\[\^([^\]\s]+)\]|^\[\^([^\]\s]+)\](?!:)')
 _FIRST_HEADING_RE = re.compile(r'(?m)^#{1,6} ')
 
 
@@ -918,7 +1231,7 @@ def rescue_orphan_footnotes(md_text):
     page-1 footnotes belong in the original. A note that IS referenced is left
     exactly where it is -- it is a working footnote and must stay one.
     """
-    refs = set(_FOOTNOTE_REF_RE.findall(md_text))
+    refs = {a or b for a, b in _FOOTNOTE_REF_RE.findall(md_text)}
     spans, bodies = [], []
     for m in _FOOTNOTE_DEF_RE.finditer(md_text):
         if m.group(1) in refs:
@@ -1000,12 +1313,20 @@ def normalize_latex_leftovers(md_text):
     md_text = ''.join(pieces)
 
     def unbracket(m):
-        inner = m.group(1)
+        whole = m.group(1)
+        inner = _INLINE_MATH_RE.sub(' ', whole)
+        if inner != whole and re.fullmatch(r'[\w  \-/,.;:&%°()]*', inner):
+            stats['brackets'] += 1
+            return '[' + whole + ']'
         # Math would carry operators, digits-with-symbols, or backslashes.
         # `%` and `°` belong here too: they are units, never a formula on
         # their own, and `\[%\]` -- the escaped `[\%]` of an Overhead column
         # -- was read back as display maths and rendered as nothing.
-        if re.fullmatch(r'[\w \-/,.%°]+', inner):
+        # A longer one has to read as prose too: three words of three letters
+        # or more, which a formula of that length does not have.
+        if re.fullmatch(r'[\w  \-/,.;:&%°]+', inner) and (
+                len(inner) <= 40
+                or len(re.findall(r'[A-Za-z]{3,}', inner)) >= 3):
             stats['brackets'] += 1
             return '[' + inner + ']'
         return m.group(0)
@@ -1033,14 +1354,20 @@ def normalize_latex_leftovers(md_text):
 #     IEEEtran prints "III-B", ICML's article prints "2.1", and many classes
 #     print nothing at all -- so it is read off the source PDF instead.
 
-_HEADING_LINE_RE = re.compile(r'^(#{1,6}) +(.+?)\s*$', re.MULTILINE)
+# `[ \t]*` and not `\s*` before the end: in MULTILINE mode `\s*$` runs on
+# through the newline to the blank line below, the rewrite then drops it, and
+# every numbered heading sat directly on its first paragraph. Harmless to
+# pandoc, but the reference-list finder reads `heading, one paragraph,
+# entries` as a heading over the entries: ViT's 감사의 글 took the place of
+# 참고문헌, and the list went out with no heading.
+_HEADING_LINE_RE = re.compile(r'^(#{1,6}) +(.+?)[ \t]*$', re.MULTILINE)
 
 
 # `\subsection{Additional \texttt{PL\_Alpha\_Hill} Comparisons}` -- the title
 # argument nests braces, so it has to be read with a balanced scan. A plain
 # `\{([^}]*)\}` stops at the inner `}` and yields a title that is both
 # truncated and unbalanced.
-_HEADING_CMD_RE = re.compile(r'\\((?:sub)*)(section|paragraph)(\*?)\s*\{')
+_HEADING_CMD_RE = re.compile(r'\\((?:sub)*)(section|paragraph)(\*?)\s*(?:\[[^\]]*\]\s*)?\{')
 
 # Wrappers whose argument IS the text. \texorpdfstring{tex}{pdf} keeps the
 # first; the second exists only because the PDF bookmark cannot take math.
@@ -1073,6 +1400,12 @@ def read_simple_macros(tex):
         if '#' not in body:                       # takes no argument
             out.setdefault(m.group(1), body)
     return out
+
+
+_HEADING_REF_RE = re.compile(
+    r'\\(?:ref|eqref|cref|Cref|autoref|pageref)\s*\{([^{}]*)\}')
+_HEADING_NOTE_RE = re.compile(
+    r'\\footnote(?:mark|text)?\s*(?:\[[^\]]*\])?\s*\{')
 
 
 def clean_heading_title(raw, macros=None):
@@ -1108,6 +1441,21 @@ def clean_heading_title(raw, macros=None):
         expanded = re.sub(r'\$\s*\\ensuremath\s*\{([^{}]*)\}\s*\$',
                           r'$\1$', expanded)
         expanded = _ENSUREMATH_RE.sub(r'$\1$', expanded)
+        # Nested braces too: higgs_atlas's `\ensuremath{H{\rightarrow\,}
+        # \gamma\gamma}\ channel` was stripped to `{H{\,}}\ channel` and the
+        # heading never met its number in the PDF.
+        nested = re.search(r'\\ensuremath\s*\{', expanded)
+        if nested:
+            close = _balanced_group(expanded, nested.end() - 1)
+            if close > 0:
+                # Already inside dollars (`$\hwwenmun$`): the wrapper goes and
+                # no second pair is added, for the reason given above.
+                inside = (expanded[:nested.start()].rstrip().endswith('$')
+                          and expanded[close:].lstrip().startswith('$'))
+                fence = '' if inside else '$'
+                expanded = (expanded[:nested.start()] + fence
+                            + expanded[nested.end():close - 1] + fence
+                            + expanded[close:])
         expanded = _TITLE_UNWRAP_RE.sub(r'\1', expanded)
         if expanded == text:
             break
@@ -1119,8 +1467,27 @@ def clean_heading_title(raw, macros=None):
     # Strip unknown commands OUTSIDE math only. `Sensitivity of $\\gamma$` would
     # otherwise become `Sensitivity of $$` -- the command removed, the empty
     # delimiters left behind.
+    # A bare group and a control space print nothing of their own: PaLM's
+    # `\paragraph{{PaLM}\ 540B}` was glossed "PaLM 540B ({PaLM} 540B)".
+    # A cited label keeps its braces, `{s: introduction}`: that is the form
+    # `cited_titles` puts the label's number into (randmat's "For Section 2").
     def strip_outside_math(chunk):
-        return re.sub(r'\\[A-Za-z]+\s*', '', chunk)
+        chunk = _HEADING_REF_RE.sub('\x00\\1\x01', chunk)
+        chunk = re.sub(r'\\[A-Za-z]+\s*', '', chunk.replace('\\ ', ' '))
+        chunk = re.sub(r'(?<!\\)[{}]', '', chunk)
+        chunk = chunk.replace('\\{', '{').replace('\\}', '}')
+        return chunk.replace('\x00', '{').replace('\x01', '}')
+
+    # A footnote on a heading is not part of its title. Planck's
+    # "Conclusions" carried its whole note into the original-title gloss.
+    while True:
+        note = _HEADING_NOTE_RE.search(text)
+        if not note:
+            break
+        close = _balanced_group(text, note.end() - 1)
+        if close < 0:
+            break
+        text = text[:note.start()] + text[close:]
 
     pieces, cursor = [], 0
     for span in re.finditer(r'\$[^$\n]+\$', text):
@@ -1139,10 +1506,14 @@ def read_tex_headings(temp_dir):
         return []
     try:
         with open(flat, 'r', encoding='utf-8', errors='replace') as fh:
-            tex = strip_tex_comments(fh.read())
+            raw = fh.read()
     except OSError:
         return []
-    macros = read_simple_macros(tex)
+    tex = strip_tex_comments(raw)
+    # The definitions are what this reads, and the stripper blanks their
+    # bodies: no heading macro was ever expanded, and higgs_atlas's
+    # `$\hwwenmun$ channel` keyed "channel".
+    macros = read_simple_macros(strip_tex_comments(raw, keep_definitions=True))
     out = []
     for m in _HEADING_CMD_RE.finditer(tex):
         open_at = m.end() - 1
@@ -1189,6 +1560,9 @@ def _source_pdf(temp_dir):
 
 def _normalize_heading(text):
     """Fold a heading to something two renderings of it can agree on."""
+    # A PDF prints `ﬁ` as one character; NFKC makes it `fi` again. Without it
+    # Sentence-BERT's "Computational Efﬁciency" never met its own title.
+    text = unicodedata.normalize('NFKC', text)
     text = re.sub(r'\$[^$]*\$', ' ', text)          # math renders differently
     text = re.sub(r'[^0-9A-Za-z]+', ' ', text)
     return re.sub(r'\s+', ' ', text).strip().lower()
@@ -1236,11 +1610,19 @@ def read_pdf_section_prefixes(temp_dir, tex_heads):
     # to find one says nothing about the numbering. Kept out of `missing` and
     # counted on its own.
     run_in_level = 0
+    # A chapter counter the source fixes and never advances puts its number
+    # in front of every section: randmat prints `5.1 Introduction`, a
+    # section numbered with two parts. Read as level 1, that number did not
+    # fit, the heading counted as unnumbered, and a stray `40` on the line
+    # above another heading was taken instead.
+    offset = 0
     try:
         with open(os.path.join(temp_dir, 'flat.tex'), 'r',
                   encoding='utf-8', errors='replace') as fh:
-            run_in_level = read_class_conventions(
-                fh.read(40000)).get('run_in_level', 0)
+            flat = fh.read()
+        run_in_level = read_class_conventions(
+            flat[:40000]).get('run_in_level', 0)
+        offset = 1 if read_fixed_counter_prefix(flat).get('chapter') else 0
     except OSError:
         pass
     pdf_path = _source_pdf(temp_dir)
@@ -1267,10 +1649,26 @@ def read_pdf_section_prefixes(temp_dir, tex_heads):
         stats['reason'] = 'could not read %s (%s)' % (os.path.basename(pdf_path), exc)
         return None, stats
 
-    return prefixes_from_lines(lines, tex_heads, run_in_level, stats)
+    # A title that cites another section prints that section's number, and
+    # the cleaned title still holds the key: randmat's ten
+    # `\paragraph{For Section \ref{s: introduction}}` read "For Section
+    # {s: introduction}" against the page's "For Section 5.1".
+    tex_heads = cited_titles(tex_heads, build_label_numbers(temp_dir))
+    return prefixes_from_lines(lines, tex_heads, run_in_level, stats, offset)
 
 
-def prefixes_from_lines(lines, tex_heads, run_in_level=0, stats=None):
+def cited_titles(tex_heads, numbers):
+    """`For Section {s: rows}` -> `For Section 5.4`, where the key is known."""
+    def cited(title):
+        return re.sub(r'\{([^{}]+)\}',
+                      lambda m: numbers.get(m.group(1).strip(), m.group(0)),
+                      title)
+    return [(level, cited(title), numbered)
+            for level, title, numbered in tex_heads]
+
+
+def prefixes_from_lines(lines, tex_heads, run_in_level=0, stats=None,
+                        offset=0):
     """[prefix or '' or None] per heading, from the PDF's text lines.
 
     The half of `read_pdf_section_prefixes` that needs no PDF, so it can be
@@ -1290,8 +1688,18 @@ def prefixes_from_lines(lines, tex_heads, run_in_level=0, stats=None):
         m = _PDF_PREFIX_RE.match(line)
         if m:
             key = _normalize_heading(m.group(2))
-            if key and key not in numbered:
-                numbered[key] = m.group(1).strip()
+            # Every distinct number a title is printed with, in order. One
+            # was kept, so ViT's second "Self-supervision" (B.1.2, after 4.6)
+            # printed with no number while the body cited "B.1.2절".
+            if key and m.group(1).strip() not in numbered.get(key, []):
+                numbered.setdefault(key, []).append(m.group(1).strip())
+            # A footnote mark run into the title's last word: planck prints
+            # `7. Conclusions42`. The title without it is the heading.
+            marked = re.match(r'^(.*[A-Za-z])\d{1,3}$', m.group(2).strip())
+            if marked:
+                bare_key = _normalize_heading(marked.group(1))
+                if bare_key and m.group(1).strip() not in numbered.get(bare_key, []):
+                    numbered.setdefault(bare_key, []).append(m.group(1).strip())
         bare = _PDF_BARE_PREFIX_RE.match(before)
         if bare:
             key = _normalize_heading(line)
@@ -1302,11 +1710,35 @@ def prefixes_from_lines(lines, tex_heads, run_in_level=0, stats=None):
             plain.add(key)
         before = line
 
-    prefixes, used = [], {}
+    joined = {}
+    for k in list(numbered) + list(split):
+        joined.setdefault(k.replace(' ', ''), k)
+    prefixes, used, used_joined = [], {}, {}
     for level, title, _is_numbered in tex_heads:
         key = _normalize_heading(title)
+        # A formula deleted can leave a key too short to mean anything:
+        # higgs_atlas's three `$H\to ...$ channel` sections all keyed
+        # "channel", met a stray "channel" line, and printed unnumbered. The
+        # formula's own letters are what the PDF prints, so try them first.
+        kept = _math_kept_key(title)
+        if kept and kept != key:
+            # Spaces aside: the PDF runs a formula into the next word,
+            # `4ℓchannel`.
+            found = joined.get(kept.replace(' ', ''))
+            if found:
+                key = found
         if key in numbered:
-            prefixes.append(numbered[key])
+            candidates = numbered[key]
+            if len(candidates) > 1:
+                # A title used twice takes its numbers in order, the one
+                # that can number this level first.
+                taken = used_joined.setdefault(key, set())
+                fresh = [p for p in candidates
+                         if p not in taken and _prefix_fits_level(p, level + offset)]
+                if fresh:
+                    taken.add(fresh[0])
+                    candidates = fresh
+            prefixes.append(candidates[0])
             stats['matched'] += 1
             continue
         # Every candidate is kept and the first that can number this level
@@ -1314,11 +1746,16 @@ def prefixes_from_lines(lines, tex_heads, run_in_level=0, stats=None):
         # A title the paper uses twice takes the candidates in order: CafeQ
         # has `2 Related work` in the body and `A Related work` in the
         # appendix, and first-wins gave both of them 2.
-        seen = used.get(key, 0)
-        fitting = [p for p in split.get(key, ()) if _prefix_fits_level(p, level)]
-        if len(fitting) > seen:
-            used[key] = seen + 1
-            prefixes.append(fitting[seen])
+        # Used numbers are tracked as a set, not a count: the count was shared
+        # across levels but indexed a list filtered by level, so ViT's second
+        # "Self-supervision" (B.1.2, a level below 4.6) found its one fitting
+        # number already "used" and printed with none.
+        taken = used.setdefault(key, set())
+        fitting = [p for p in split.get(key, ())
+                   if p not in taken and _prefix_fits_level(p, level + offset)]
+        if fitting:
+            taken.add(fitting[0])
+            prefixes.append(fitting[0])
             stats['matched'] += 1
             stats['split'] = stats.get('split', 0) + 1
             continue
@@ -1329,8 +1766,22 @@ def prefixes_from_lines(lines, tex_heads, run_in_level=0, stats=None):
         # The column was too narrow and the PDF wrapped the title, so the
         # extracted line holds only its beginning.
         partial = _longest_prefix_match(key, numbered)
+        if partial is None and kept:
+            # The formula's letters again, now on a wrapped line: planck's
+            # "3.1. Changes in the base ΛCDM parameters compared to" keys
+            # "cdm" where the title, its formula deleted, does not.
+            partial = _longest_prefix_match(kept, numbered)
         if partial is not None:
-            prefixes.append(numbered[partial])
+            prefixes.append(numbered[partial][0])
+            stats['matched'] += 1
+            stats['wrapped'] += 1
+            continue
+        # Wrapped AND set apart from its number: Sentence-BERT prints `4`,
+        # then `Evaluation - Semantic Textual`, then `Similarity`.
+        partial = _longest_prefix_match(key, split)
+        fitting = [p for p in split.get(partial, ()) if _prefix_fits_level(p, level + offset)]
+        if partial is not None and fitting:
+            prefixes.append(fitting[0])
             stats['matched'] += 1
             stats['wrapped'] += 1
             continue
@@ -1338,7 +1789,17 @@ def prefixes_from_lines(lines, tex_heads, run_in_level=0, stats=None):
         # LaTeX side and the PDF renders as an ordinary letter.
         extended = _math_extended_match(title, key, numbered)
         if extended is not None:
-            prefixes.append(numbered[extended])
+            prefixes.append(numbered[extended][0])
+            stats['matched'] += 1
+            stats['wrapped'] += 1
+            continue
+        # The same, set apart from its number: VAE prints `B` on one line and
+        # `Solution of −DKL(...), Gaussian case` on the next.
+        extended = _math_extended_match(title, key, split)
+        fitting = [p for p in split.get(extended, ())
+                   if _prefix_fits_level(p, level + offset)]
+        if extended is not None and fitting:
+            prefixes.append(fitting[0])
             stats['matched'] += 1
             stats['wrapped'] += 1
             continue
@@ -1373,6 +1834,21 @@ def enough_located(locatable, share=0.6, floor=3):
     return max(floor, int(share * locatable))
 
 
+def _math_kept_key(title):
+    r"""The heading key with its formulas' letters kept, or None without one.
+
+    `$H\to ZZ^{(*)}\to 4\ell$ channel` -> `h zz 4 channel`, which is what the
+    PDF's `H →ZZ(∗) →4ℓchannel` normalises to: commands go, letters and
+    digits stay.
+    """
+    if '$' not in (title or ''):
+        return None
+    # `\ell` prints ℓ, which NFKC folds to l on the PDF side.
+    text = re.sub(r'\\ell(?![A-Za-z])', 'l', title)
+    text = re.sub(r'\\[A-Za-z]+', ' ', text)
+    return _normalize_heading(text.replace('$', ' '))
+
+
 def _longest_prefix_match(key, numbered, minimum=14):
     """The longest heading in `numbered` that `key` starts with."""
     best = None
@@ -1399,10 +1875,24 @@ def _math_extended_match(title, key, numbered, minimum=10):
     candidate extends the key: a heading that is a genuine prefix of another
     ("Notation" before "Notation and conventions") must stay unmatched rather
     than take its neighbour's number.
+
+    The formula can sit anywhere, so each `$...$` becomes a gap of zero or
+    more PDF words where it stood. Testing only for an extension at the end
+    missed VAE's appendix B, `Solution of $-D_{KL}(...)$, Gaussian case`,
+    which printed without its letter.
     """
     if '$' not in (title or '') or len(key) < minimum:
         return None
-    hits = [c for c in numbered if c != key and c.startswith(key)]
+    rx = ''
+    for part in re.split(r'(\$[^$]*\$)', title):
+        if len(part) > 1 and part[0] == '$' and part[-1] == '$':
+            rx += r'(?:[0-9a-z]+ )*?'
+        else:
+            rx += ''.join(re.escape(w) + ' '
+                          for w in _normalize_heading(part).split())
+    pattern = re.compile(rx)
+    hits = [c for c in numbered
+            if c != key and pattern.fullmatch(c + ' ')]
     return hits[0] if len(hits) == 1 else None
 
 
@@ -1432,6 +1922,36 @@ def _already_says(translated, original):
 _GLOSS_REF_RE = re.compile(
     r'\s*\\[a-zA-Z]*ref\*?\s*\{([^{}]*)\}'
     r'|\s*\{([a-z]{1,12}:[^{}]{1,60})\}')
+
+
+_TRAILING_TAG_RE = re.compile(r'\s*(\([^()]{1,12}\))\s*$')
+_INLINE_MATH_RE = re.compile(r'(?<!\\)\$[^$]+\$')
+
+
+def _math_from(translated, gloss):
+    """The gloss with each `$...$` replaced by the translated title's own,
+    in order -- only when both carry the same number of them."""
+    ours = _INLINE_MATH_RE.findall(translated)
+    theirs = _INLINE_MATH_RE.findall(gloss)
+    if not ours or len(ours) != len(theirs):
+        return gloss
+    spans = iter(ours)
+    return _INLINE_MATH_RE.sub(lambda _m: next(spans), gloss)
+
+
+def _without_shared_tag(gloss, translated):
+    """The gloss less a closing `(Q1)` the translated heading already ends with.
+
+    2609.11801 tags three sections `(Q1)`, `(Q2)` and `(Q3)` after the research
+    questions its introduction asks. The translator keeps the tag, the gloss
+    repeats the whole original, and the book printed
+    "정확하고 확장 가능한 순환 추론 (Q1) (Accurate and scalable recurrent
+    reasoning (Q1))". The tag is not a word to translate; once is enough.
+    """
+    tag = _TRAILING_TAG_RE.search(gloss)
+    if tag and translated.rstrip().endswith(tag.group(1)):
+        return gloss[:tag.start()].strip()
+    return gloss
 
 
 def _gloss_reference(original, numbers):
@@ -1481,7 +2001,7 @@ def theorem_declarations(temp_dir):
 
     names = sorted(set(envs) | set(starred), key=lambda n: (-len(n), n))
     scan = re.compile(
-        r'\\((?:sub)*)section(\*?)\s*\{'
+        r'\\((?:sub)*)section(\*?)\s*(?:\[[^\]]*\]\s*)?\{'
         r'|\\begin\{(' + '|'.join(re.escape(n) for n in names) + r')\}')
 
     section_head = ''
@@ -1621,7 +2141,16 @@ def number_sections(md_text, temp_dir, bilingual=True):
             continue  # already numbered; do not double up
         text = f'{label} {translated}'.strip()
         if bilingual and original and not _already_says(translated, original):
-            gloss = _gloss_reference(original, gloss_numbers)
+            gloss = _without_shared_tag(_gloss_reference(original, gloss_numbers),
+                                        translated)
+            # The original title comes from flat.tex, where the paper's own
+            # math shorthand is still unexpanded; texmath cannot read `\qPhi`,
+            # and VAE's appendix heading printed
+            # `$- D_{KL}(\qPhi(\bz) || \pT(\bz))$`. The translated title holds
+            # the same formulas, in the same order and fully expanded -- the
+            # translator only ever saw placeholders -- so take them from there.
+            gloss = _math_from(translated, gloss)
+            gloss, _n = expand_math_macros(gloss, temp_dir)
             if gloss:
                 text += f' ({gloss})'
         pieces.append(md_text[cursor:m.start()])

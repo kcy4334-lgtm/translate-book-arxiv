@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 
 import arxiv_backend
+import latex_rows
 
 from build_common import (
     _CAPTION_CMD_RE, _COMMENT_LINE_RE, _balanced_group, _brace_group,
@@ -22,7 +23,8 @@ from build_common import (
 )
 
 from numbering import (
-    build_float_numbers, build_label_index, read_float_units,
+    build_bibitem_numbers, build_float_numbers, build_label_index,
+    fix_particles, read_float_units, reference_renderer,
 )
 
 
@@ -48,14 +50,20 @@ from numbering import (
 # swallows the HTML table injected inside it. So the whole float is replaced,
 # and its `\caption{...}` is rendered separately into a real <caption>.
 
-_TABULAR_BEGIN = r'\begin{tabular}'
-_TABULAR_END = r'\end{tabular}'
 # `tabular*` is the width-setting variant, and searching for the plain spelling
 # misses it completely — the string `\begin{tabular}` is not a substring of
 # `\begin{tabular*}`. BERT's GLUE results table is written that way: the float
 # was found by no scan, converted by nothing, and reached the page as nothing.
-_TABULAR_BEGIN_RE = re.compile(r'\\begin\{tabular\*?\}')
-_TABULAR_END_RE = re.compile(r'\\end\{tabular\*?\}')
+#
+# The opening and the closing name the same environments. A second, wider
+# pattern further down this module once took this one's name and replaced it:
+# the finder then opened on `\begin{tabularx}` and on the `\begin{array}` of a
+# displayed formula, found no `\end{tabular}` to close either, and stopped
+# looking. Every table after the first such one went unconverted: ViT's
+# tabularx Table 9 stopped the build, and a display `array` above a table
+# hid it. `array` is math, never a table here.
+_TABULAR_BEGIN_RE = re.compile(r'\\begin\{(?:tabular\*?|tabularx|tabulary)\}')
+_TABULAR_END_RE = re.compile(r'\\end\{(?:tabular\*?|tabularx|tabulary)\}')
 # Wrappers that take the tabular as their last braced argument.
 _TABLE_WRAPPERS = (r'\resizebox', r'\scalebox', r'\colorbox', r'\fbox', r'\makebox')
 # Float environments a tabular is commonly parked in.
@@ -244,6 +252,15 @@ def find_raw_latex_tables(text):
     for entry in out:
         if seen.get((entry['start'], entry['stop'])) is not entry:
             entry['notes'] = None
+    # So does a caption the float gives once: Shor sets the Toffoli and
+    # Fredkin truth tables side by side under one caption, and both printed
+    # "표 3.1". The first tabular keeps it. Two captions (AlphaQ) stay two.
+    given = set()
+    for entry in out:
+        key = (entry['start'], entry['stop'], entry['caption'])
+        if entry['caption'] and key in given:
+            entry['caption'] = None
+        given.add(key)
     return out
 
 
@@ -409,8 +426,13 @@ def check_badge_placement(md_text, lang_cfg=None):
     # is worse than none, so the shape is spelled out instead of bounded.
     badge = re.compile(
         r'(?:\\textbf\{|\*\*)\s*' + re.escape(label)
-        + r'\s+[A-Za-z]?[\d.]+(?:\s*\(Table\s+[A-Za-z]?[\d.]+\))?\s*'
-          r'(?:\}|\*\*)')
+        + r'\s+[A-Za-z]?[\d.]+(?:\s*\(Table\s+[A-Za-z]?[\d.]+\))'
+        # A badge in another language always carries "(Table N)"; a bold
+        # "표 1" without it is the paper's own reference. ResNet's figure 3
+        # caption says `\textbf{Table~\ref{tab:arch}} shows more details`,
+        # and the build refused the book for a badge on prose.
+        + ('?' if label == 'Table' else '')
+        + r'\s*(?:\}|\*\*)')
     stray = []
     total = 0
     for m in badge.finditer(md_text):
@@ -489,6 +511,30 @@ def _clean_colspec(spec):
         elif ch in 'XY':
             out.append('l')                # tabularx stretch columns
             i += 1
+        elif ch == '*' and i + 1 < len(spec) and spec[i + 1] == '{':
+            # `*{3}{c}` is three columns. Counted once, a 12-column table
+            # was given a preamble of 10.
+            count, j = _brace_group(spec, i + 1)
+            if j < len(spec) and spec[j] == '{':
+                inner, i = _brace_group(spec, j)
+                times = int(count) if count.strip().isdigit() else 1
+                out.append(_clean_colspec(inner) * times)
+            else:
+                i = j
+        elif ch == 'S':
+            # siunitx's number column, with its options. Dropped, PaLM's
+            # `ll SS|SSSS` became `ll|`: six columns gone, and pandoc
+            # gave the table up.
+            i += 1
+            if i < len(spec) and spec[i] == '[':
+                close = spec.find(']', i)
+                i = close + 1 if close > 0 else len(spec)
+            out.append('r')
+        elif ch.isalpha() and ch.isupper():
+            # A column type the paper declared itself (`\newcolumntype{C}`).
+            # Its definition is not here; a column it certainly is.
+            out.append({'L': 'l', 'R': 'r'}.get(ch, 'c'))
+            i += 1
         elif ch == '|':
             out.append('|')
             i += 1
@@ -497,10 +543,109 @@ def _clean_colspec(spec):
     return ''.join(out) or 'l'
 
 
+def column_rules(spec):
+    r"""({boundary: 'dark'|'soft'}, columns) from a tabular preamble.
+
+    Boundary k lies before column k; boundary `columns` is the right edge.
+    `|` is a dark rule; `!{\color{lightgray}\vline}` (any `!{...\vline}`
+    holding a colour) a soft one.
+    """
+    rules, col, i = {}, 0, 0
+    while i < len(spec):
+        ch = spec[i]
+        if ch == '|':
+            rules[col] = 'dark'
+            i += 1
+        elif ch in '@!><' and i + 1 < len(spec) and spec[i + 1] == '{':
+            body, i = _brace_group(spec, i + 1)
+            if ch == '!' and '\\vline' in (body or ''):
+                rules[col] = 'soft' if '\\color' in body else 'dark'
+        elif ch == '*' and i + 1 < len(spec) and spec[i + 1] == '{':
+            count, j = _brace_group(spec, i + 1)
+            if j < len(spec) and spec[j] == '{':
+                inner, i = _brace_group(spec, j)
+                times = int(count) if count.strip().isdigit() else 1
+                for _ in range(times):
+                    sub, n = column_rules(inner)
+                    rules.update({col + k: v for k, v in sub.items()})
+                    col += n
+            else:
+                i = j
+        elif ch in 'pmbPLRCX' and i + 1 < len(spec) and spec[i + 1] == '{':
+            _, i = _brace_group(spec, i + 1)
+            col += 1
+        elif ch == 'S' and i + 1 < len(spec) and spec[i + 1] == '[':
+            close = spec.find(']', i)
+            i = close + 1 if close > 0 else len(spec)
+            col += 1
+        elif ch.isalpha():
+            col += 1
+            i += 1
+        else:
+            i += 1
+    return rules, col
+
+
+_CELL_TAG_RE = re.compile(r'<(td|th)\b([^>]*)>')
+
+
+def mark_column_rules(html, latex):
+    r"""Give the cells next to a vertical rule the class the print sheet draws.
+
+    pandoc drops every `|` in a column spec, so no table in a book carried a
+    vertical rule. ViT's Table 9 separates its three VTAB task groups with
+    grey ones, and ResNet's tables rule off every column.
+    """
+    m = _PREAMBLE_ENV_RE.search(latex)
+    if not m:
+        return html
+    i = m.end()
+    for _ in range(_TABULAR_ENVS.get(m.group(1), 0)):
+        i = re.match(r'\s*(?:\[[^\]]*\]\s*)?', latex[i:]).end() + i
+        if i < len(latex) and latex[i] == '{':
+            _, i = _brace_group(latex, i)
+    i = re.match(r'\s*(?:\[[^\]]*\]\s*)?', latex[i:]).end() + i
+    if i >= len(latex) or latex[i] != '{':
+        return html
+    spec, _end = _brace_group(latex, i)
+    rules, columns = column_rules(spec or '')
+    if not rules:
+        return html
+
+    def mark_row(row_match):
+        row, col, pieces, cursor = row_match.group(0), 0, [], 0
+        for cell in _CELL_TAG_RE.finditer(row):
+            attrs = cell.group(2)
+            span = re.search(r'colspan="(\d+)"', attrs)
+            width = int(span.group(1)) if span else 1
+            classes = []
+            if col in rules:
+                classes.append('vrule-left' + ('-soft' if rules[col] == 'soft' else ''))
+            if col + width == columns and columns in rules:
+                classes.append('vrule-right' + ('-soft' if rules[columns] == 'soft' else ''))
+            col += width
+            if not classes:
+                continue
+            existing = re.search(r'class="([^"]*)"', attrs)
+            if existing:
+                attrs = attrs.replace(existing.group(0), 'class="%s %s"' % (
+                    existing.group(1), ' '.join(classes)))
+            else:
+                attrs += ' class="%s"' % ' '.join(classes)
+            pieces.append(row[cursor:cell.start()])
+            pieces.append('<%s%s>' % (cell.group(1), attrs))
+            cursor = cell.end()
+        pieces.append(row[cursor:])
+        return ''.join(pieces)
+
+    return re.sub(r'<tr\b[^>]*>.*?</tr>', mark_row, html, flags=re.DOTALL)
+
+
 # How many brace groups sit between the environment name and the preamble.
 _TABULAR_ENVS = {'tabular': 0, 'array': 0, 'longtable': 0,
                  'tabular*': 1, 'tabularx': 1, 'tabulary': 1}
-_TABULAR_BEGIN_RE = re.compile(
+# Its own name: as `_TABULAR_BEGIN_RE` it replaced the finder's pattern above.
+_PREAMBLE_ENV_RE = re.compile(
     r'\\begin\{(tabular\*?|array|longtable|tabularx|tabulary)\}')
 
 
@@ -517,7 +662,7 @@ def normalise_tabular_preambles(latex):
     Returns (latex, number of preambles rewritten).
     """
     out, cursor, changed = [], 0, 0
-    for m in _TABULAR_BEGIN_RE.finditer(latex):
+    for m in _PREAMBLE_ENV_RE.finditer(latex):
         if m.start() < cursor:
             continue
         skip = _TABULAR_ENVS.get(m.group(1), 0)
@@ -739,7 +884,6 @@ def grid_tables_to_pipe(md_text):
 
 
 _HEADER_END_RE = re.compile(r'\\(?:midrule|hline)\b')
-_ROW_BREAK_RE = re.compile(r'\\\\')
 _TR_RE = re.compile(r'<tr[^>]*>.*?</tr>', re.DOTALL)
 
 
@@ -759,15 +903,22 @@ def header_row_count(latex):
     end = _first_body_rule(body)
     if end is None:
         return 0
-    rows = len(_ROW_BREAK_RE.findall(body[:end]))
-    total = len(_ROW_BREAK_RE.findall(body))
+    # Breaks that end a row. `\makecell[c]{Prior \\SOTA}` holds one that
+    # does not: PaLM's two-deck translation header counted nine rows, and
+    # Word was told to repeat all nine.
+    rows = len(latex_rows.split_rows(body[:end])) - 1
+    total = len(latex_rows.split_rows(body)) - 1
     return rows if 0 < rows < total else 0
 
 
 def _header_body(latex):
     """The tabular's rows, with comments and the top rule out of the way."""
     body = latex[latex.find('}', latex.find('{')) + 1:]
-    return re.sub(r'(?m)%.*$', '', body).replace('\\toprule', '', 1)
+    # Comments go by the helper that honours `\%`. A bare `%.*$` took
+    # 2609.11801's `accuracy (\%)` for one, cut its header row there with the
+    # `\\` that ended it, and the table came out with no header at all.
+    body = strip_tex_comments(body, keep_definitions=True)
+    return body.replace('\\toprule', '', 1)
 
 
 def _first_body_rule(body):
@@ -778,7 +929,7 @@ def _first_body_rule(body):
     header's end would say the table has no header at all.
     """
     for m in _HEADER_END_RE.finditer(body):
-        if _ROW_BREAK_RE.search(body[:m.start()]):
+        if len(latex_rows.split_rows(body[:m.start()])) > 1:
             return m.start()
     return None
 
@@ -811,7 +962,7 @@ def body_rule_rows(latex):
     after = after[_HEADER_END_RE.match(after).end():] \
         if _HEADER_END_RE.match(after) else after
     marked = {}
-    for index, piece in enumerate(_ROW_BREAK_RE.split(after)[:-1]):
+    for index, piece in enumerate(latex_rows.split_rows(after)[:-1]):
         if not index:
             continue
         if _HEADER_END_RE.search(piece):
@@ -864,7 +1015,7 @@ def shaded_body_rows(latex):
     after = body[end:]
     after = after[_HEADER_END_RE.match(after).end():] \
         if _HEADER_END_RE.match(after) else after
-    pieces = _ROW_BREAK_RE.split(after)[:-1]
+    pieces = latex_rows.split_rows(after)[:-1]
     return ({i for i, piece in enumerate(pieces) if _ROWCOLOR_RE.search(piece)},
             len(pieces))
 
@@ -1018,8 +1169,10 @@ def simplify_symbol_math(html):
 
 _BIBITEM_LABEL_RE = re.compile(r'\\bibitem\s*\[([^\]]*)\]\s*\{([^{}]*)\}')
 _LABEL_YEAR_RE = re.compile(r'^(.*?)\(\s*([^()]*?)\s*\)')
+# `\citet*` (every author) and `\Citet` (capitalised) too; neither matched,
+# and the command stayed in the table for pandoc to drop.
 _FRAGMENT_CITE_RE = re.compile(
-    r'\\cite([a-zA-Z]*)\s*(?:\[[^\]]*\])*\s*\{([^{}]*)\}')
+    r'\\[Cc]ite([a-zA-Z]*)\*?\s*(?:\[[^\]]*\])*\s*\{([^{}]*)\}')
 # `\text{PQE}` is amsmath's, and outside math pandoc drops it with its body.
 # CafeQ's table 7 printed no header at all over the column it is sorted by.
 # `\textrm` says the same thing in both modes.
@@ -1111,13 +1264,31 @@ def build_citation_labels(md_text):
     """
     labels = {}
     for m in _BIBITEM_LABEL_RE.finditer(md_text):
-        split = _LABEL_YEAR_RE.match(m.group(1))
+        label = m.group(1).strip()
+        # acl_natbib writes the whole label as one group,
+        # `[{Misra et~al.(2016)Misra, Ecker, and Walker}]`, and the brace
+        # then printed in front of the authors: `({Misra et al. 2016)`.
+        if label.startswith('{') and label.endswith('}'):
+            label = label[1:-1]
+        split = _LABEL_YEAR_RE.match(label)
         if not split:
+            # An alphabetic label, `[DHS10]`: the body prints it as it
+            # stands, so this does too. VAE's algorithm cited
+            # `\cite{duchi2010adaptive}` and the box printed the command.
+            cleaned = arxiv_backend._clean_bib_label(label)
+            if cleaned:
+                labels[m.group(2).strip()] = cleaned
             continue
         authors = split.group(1).replace('~', ' ').strip()
         year = re.sub(r'[{}]', '', split.group(2)).strip()
         if authors and year:
             labels[m.group(2).strip()] = '%s %s' % (authors, year)
+    if not labels:
+        # A numbered list, `\bibitem{key}` with no label: the body prints
+        # `[41]` by position (`build_bibitem_numbers`), so the table does
+        # too. ResNet's tables cite VGG, GoogLeNet and PReLU-net that way,
+        # and every one of those citations was dropped.
+        labels = {k: str(n) for k, n in build_bibitem_numbers(md_text).items()}
     return labels
 
 
@@ -1190,6 +1361,44 @@ def build_citation_labels_from_bib(temp_dir):
     return labels
 
 
+def citation_labels(md_text, temp_dir):
+    r"""{key: 'Authors Year'}, from wherever this paper keeps its list.
+
+    The inlined `\bibitem` list in the text, else the one in flat.tex (the
+    text's was rendered to plain entries before tables are expanded), else
+    the `.bib` citeproc read.
+    """
+    labels = build_citation_labels(md_text)
+    if not labels and temp_dir:
+        try:
+            with open(os.path.join(temp_dir, 'flat.tex'), encoding='utf-8',
+                      errors='replace') as fh:
+                labels = build_citation_labels(fh.read())
+        except OSError:
+            pass
+    return labels or build_citation_labels_from_bib(temp_dir)
+
+
+_EQREF_RE = re.compile(r'\\eqref\s*\{([^{}]+)\}')
+
+
+def resolve_float_links(tex, md_text, temp_dir):
+    r"""A raw float's `\cite`, `\ref` and `\eqref`, resolved. Returns tex.
+
+    An algorithm float, like a table, is kept as LaTeX past the point where
+    the body's references and citations are resolved. VAE's algorithm said
+    "section~\ref{subsec:our_estimator}" and "Adagrad~\cite{duchi2010adaptive}";
+    pandoc dropped both commands and the page read "section~" and "Adagrad~".
+    """
+    tex, _n = resolve_fragment_citations(tex, citation_labels(md_text, temp_dir))
+    numbers = fragment_reference_numbers(temp_dir)
+    tex = _EQREF_RE.sub(lambda m: '\\ref{%s}' % m.group(1)
+                        if m.group(1).strip() not in numbers
+                        else '(%s)' % numbers[m.group(1).strip()], tex)
+    tex, _done, _missed = resolve_fragment_references(tex, numbers)
+    return tex
+
+
 _FRAGMENT_REF_RE = re.compile(r'\\ref\s*\{([^{}]+)\}')
 
 
@@ -1224,6 +1433,30 @@ def resolve_fragment_references(tex, numbers):
     return out, total - len(missed), sorted(set(missed))
 
 
+_FRAGMENT_CREF_RE = re.compile(r'\\(?:[cC]ref|autoref)\s*\{([^{}]+)\}')
+
+
+def resolve_fragment_crefs(tex, render):
+    r"""`\cref{fig:x}` inside a raw table -> `그림 27`. (text, done, missed).
+
+    Unlike `\ref`, cleveref prints the word itself, so the word is supplied
+    here, the way the markdown pass supplies it. PaLM's table captions printed
+    `[fig:contd_training_results]` fourteen times. A key that does not
+    resolve stays as written.
+    """
+    missed = []
+
+    def swap(m):
+        rendered = render(m.group(1))
+        if rendered is None:
+            missed.append(m.group(1).strip())
+            return m.group(0)
+        return rendered
+
+    out, total = _FRAGMENT_CREF_RE.subn(swap, tex)
+    return out, total - len(missed), sorted(set(missed))
+
+
 def fragment_reference_numbers(temp_dir):
     r"""{label: printed number} for anything a `\ref` inside a float names.
 
@@ -1245,6 +1478,15 @@ def fragment_reference_numbers(temp_dir):
     return numbers
 
 
+# natbib's author-year forms, per key; `\citep` and the rest are a group in
+# parentheses (`cite_group`). `\citeauthor` printed `A (2020)` and `\citealp`
+# `(A 2020)` while every one was read as `\citet` or `\citep`.
+_NATBIB_FORMS = {'t': '%(a)s (%(y)s)', 'author': '%(a)s', 'alt': '%(a)s %(y)s',
+                 'alp': '%(a)s, %(y)s', 'year': '%(y)s',
+                 'yearpar': '(%(y)s)'}
+_LABEL_YEAR_TAIL_RE = re.compile(r'\s((?:19|20)\d{2}[a-z]?)$')
+
+
 def resolve_fragment_citations(tex, labels):
     """Render a raw table's `\\citep{key}` the way the body renders it.
 
@@ -1262,17 +1504,26 @@ def resolve_fragment_citations(tex, labels):
         if not keys or len(shown) != len(keys):
             return m.group(0)
         count[0] += 1
-        joined = '; '.join(shown)
-        if m.group(1) in ('t', 'author', 'alt'):
-            head, _sep, year = joined.rpartition(' ')
-            return '%s (%s)' % (head, year) if head else joined
-        return '(%s)' % joined
+        form = _NATBIB_FORMS.get(m.group(1).lower())
+        if not form:
+            return arxiv_backend.cite_group(shown)
+        out = []
+        for label in shown:
+            year = _LABEL_YEAR_TAIL_RE.search(label)
+            if not year:
+                return arxiv_backend.cite_group(shown)   # alpha: `[BJP12]`
+            out.append(form % {'a': label[:year.start()].rstrip(),
+                               'y': year.group(1)})
+        return '; '.join(out)
 
     return _FRAGMENT_CITE_RE.sub(sub, tex), count[0]
 
 
+# `\shortstack` too, which pandoc does not drop but worse: its `\\` ends the
+# table row, so GPT-3's `\shortstack{Quantity \\ (tokens)}` header split into
+# four rows with "Quantity" gone.
 _CELL_WRAPPER_HEAD_RE = re.compile(
-    r'\\(?:makecell|thead)\s*(?:\[[^\]\n]*\])?\s*(?=\{)')
+    r'\\(?:makecell|thead|shortstack)\s*(?:\[[^\]\n]*\])?\s*(?=\{)')
 # The row break INSIDE such a cell. It separates two lines of one cell, not
 # two table rows, so it becomes a space rather than a break.
 _CELL_ROW_BREAK_RE = re.compile(r'\s*\\\\\s*')
@@ -1446,8 +1697,137 @@ def drop_multicolumn_spacing(tex):
         + m.group(3), tex)
 
 
+_TIKZ_MARK_RE = re.compile(
+    r'\\tikz\s*\\(?:fill|filldraw|draw)\s*\[([^\]]*)\]\s*\([^()]*\)\s*'
+    r'(circle|rectangle)\s*(?:\([^()]*\))?\s*;')
+_GLYPHS = {'circle': '●', 'rectangle': '■'}
+
+
+def tikz_marks_to_glyphs(tex):
+    r"""`\tikz\fill[natural] (0,0) circle (.5ex);` -> `\textcolor{natural}{●}`.
+
+    A one-shape TikZ picture inside a table is a coloured mark. ViT tags each
+    of the 19 VTAB tasks in Table 9 with one, Natural, Specialized or
+    Structured, and the book printed the task names without them. Returns
+    (tex, count).
+    """
+    def glyph(m):
+        options = [o.strip() for o in m.group(1).split(',')]
+        colour = next((o for o in options if o and '=' not in o), None)
+        mark = _GLYPHS[m.group(2)]
+        return '\\textcolor{%s}{%s}' % (colour, mark) if colour else mark
+    tex, count = _TIKZ_MARK_RE.subn(glyph, tex)
+    # The mark sits in `\raisebox{0.5pt}{...}`, which pandoc drops with its
+    # content; the shift is half a point and the mark is the content.
+    out, cursor = [], 0
+    for m in arxiv_backend._RAISEBOX_RE.finditer(tex):
+        if m.start() < cursor:
+            continue
+        close = _balanced_group(tex, m.end())
+        if close < 0:
+            continue
+        out.append(tex[cursor:m.start()])
+        out.append(tex[m.end() + 1:close - 1])
+        cursor = close
+    out.append(tex[cursor:])
+    return ''.join(out), count
+
+
+_DEFINECOLOR_RE = re.compile(
+    r'\\definecolor\s*\{([^{}]+)\}\s*\{(rgb|RGB|HTML|gray)\}\s*\{([^{}]+)\}')
+
+
+def defined_colours(temp_dir):
+    """{name: '#rrggbb'} for every colour flat.tex defines."""
+    if not temp_dir:
+        return {}
+    try:
+        with open(os.path.join(temp_dir, 'flat.tex'), encoding='utf-8',
+                  errors='replace') as fh:
+            tex = fh.read()
+    except OSError:
+        return {}
+    out = {}
+    for name, model, spec in _DEFINECOLOR_RE.findall(tex):
+        try:
+            if model == 'HTML':
+                value = spec.strip().lower()
+                if not re.fullmatch(r'[0-9a-f]{6}', value):
+                    continue
+            else:
+                parts = [float(p) for p in spec.replace(' ', '').split(',')]
+                if model == 'gray':
+                    parts = parts * 3
+                scale = 1.0 if model == 'RGB' else 255.0
+                value = ''.join('%02x' % max(0, min(255, round(p * scale)))
+                                for p in parts[:3])
+        except ValueError:
+            continue
+        out[name.strip()] = '#' + value
+    return out
+
+
+def colours_by_value(tex, colours):
+    r"""`\textcolor{natural}` -> `\textcolor{#b65555}` for a defined name.
+
+    pandoc copies the name into the style attribute as it is, and a browser
+    knows `red` but not a colour the paper named itself.
+    """
+    if not colours:
+        return tex
+    return re.sub(r'\\textcolor\s*\{([^{}]+)\}',
+                  lambda m: '\\textcolor{%s}' % colours.get(m.group(1).strip(),
+                                                              m.group(1)),
+                  tex)
+
+
+_CLOSING_BREAK_RE = re.compile(
+    r'(\\(?:bottomrule|hline|midrule|toprule)(?:\[[^\]]*\])?)\s*\\\\'
+    r'(?:\s*\[[^\]]*\])?(\s*\\end\{(?:tabular\*?|tabularx|tabulary|longtable)\})')
+
+
+def drop_closing_break(tex):
+    r"""`\bottomrule\\[-0.8cm]\end{tabular}` -> `\bottomrule\end{tabular}`.
+
+    A row break after the closing rule opens a row with nothing in it; LaTeX
+    sets it in no height (U-Net pulls it up 0.8 cm), pandoc as a blank row
+    under the table. Returns (text, count).
+    """
+    return _CLOSING_BREAK_RE.subn(r'\1\2', tex)
+
+
+_CELL_FOOTNOTE_RE = re.compile(r'\\(?:tablefootnote|footnote)\s*(?:\[[^\]]*\])?\s*\{')
+
+
+def footnotes_to_notes(tex):
+    r"""A footnote in a cell becomes a mark there and a note under the table.
+
+    Returns (tex, [note, ...]). pandoc has no reader for `\tablefootnote` and
+    dropped it with its text: PaLM's FLOP-count row lost the sentence saying
+    how the count was made. A footnote rendered inside a fragment would land
+    in the fragment, not on the page's notes, so the table carries its own,
+    marked a, b, ... as `threeparttable` notes already are.
+    """
+    notes = []
+    out, cursor = [], 0
+    for m in _CELL_FOOTNOTE_RE.finditer(tex):
+        if m.start() < cursor:
+            continue
+        close = _balanced_group(tex, m.end() - 1)
+        if close < 0:
+            continue
+        mark = chr(ord('a') + len(notes)) if len(notes) < 26 else str(len(notes) + 1)
+        notes.append('\\textsuperscript{%s} %s'
+                     % (mark, tex[m.end():close - 1].strip()))
+        out.append(tex[cursor:m.start()])
+        out.append('\\textsuperscript{%s}' % mark)
+        cursor = close
+    out.append(tex[cursor:])
+    return ''.join(out), notes
+
+
 def expand_raw_latex_tables(md_text, pandoc=None, math_mode='mathml',
-                            output='html', temp_dir=None):
+                            output='html', temp_dir=None, lang_cfg=None):
     """Convert raw LaTeX tables into real tables.
 
     `output='html'` gives HTML tables carrying the sizing classes the print
@@ -1472,12 +1852,14 @@ def expand_raw_latex_tables(md_text, pandoc=None, math_mode='mathml',
         return md_text, 0, len(tables)
 
     converted = failed = 0
-    cite_labels = build_citation_labels(md_text)
-    if not cite_labels:
-        # No inlined `\bibitem` list. The paper shipped a `.bib` and let
-        # citeproc render it, so the keys live there instead (K152).
-        cite_labels = build_citation_labels_from_bib(temp_dir)
+    # The inlined list is not in the text any more by this point:
+    # `resolve_bibliography` has rendered it, and Sentence-BERT's table
+    # printed "SVR" for "SVR (Misra et al., 2016)". `citation_labels` falls
+    # back to flat.tex, then to the `.bib` citeproc read (K152).
+    cite_labels = citation_labels(md_text, temp_dir)
+    colours = defined_colours(temp_dir)
     ref_numbers = fragment_reference_numbers(temp_dir)
+    render_cref = reference_renderer(temp_dir, lang_cfg)
     refs_done, refs_missed = 0, []
     shaded_rows = 0
     pieces, cursor = [], 0
@@ -1492,6 +1874,11 @@ def expand_raw_latex_tables(md_text, pandoc=None, math_mode='mathml',
             t['bare'], _labels = arxiv_backend.unwrap_rotatebox(t['bare'])
             t['bare'], _notes = arxiv_backend.unwrap_table_notes(t['bare'])
             t['bare'], _at = drop_multicolumn_spacing(t['bare'])
+            t['bare'], _br = drop_closing_break(t['bare'])
+            t['bare'], cell_notes = footnotes_to_notes(t['bare'])
+            if cell_notes:
+                t['notes'] = '\n\n'.join(
+                    ([t['notes']] if t.get('notes') else []) + cell_notes)
             # A protected float never met the citation resolver or the
             # leftover-command pass, so both have to happen here or the
             # reader loses the source beside a benchmark and the header
@@ -1504,7 +1891,16 @@ def expand_raw_latex_tables(md_text, pandoc=None, math_mode='mathml',
                     fixed, ref_numbers)
                 refs_done += done
                 refs_missed.extend(missed)
+                fixed, done, missed = resolve_fragment_crefs(fixed, render_cref)
+                refs_done += done
+                refs_missed.extend(missed)
+                if done:
+                    # The translator wrote a particle after a key it could
+                    # not read as a number; agree it with the number now.
+                    fixed, _p = fix_particles(fixed, lang_cfg)
                 fixed, _c = rewrite_color_declarations(fixed)
+                fixed, _d = tikz_marks_to_glyphs(fixed)
+                fixed = colours_by_value(fixed, colours)
                 t[part] = _TEXT_MACRO_RE.sub(r'\\textrm', fixed)
             if output == 'markdown':
                 body = _latex_fragment_to_markdown(t['bare'], pandoc, work,
@@ -1515,8 +1911,15 @@ def expand_raw_latex_tables(md_text, pandoc=None, math_mode='mathml',
                 if t['caption']:
                     cap = _latex_fragment_to_markdown(t['caption'], pandoc, work,
                                                       'cap%d.tex' % n)
+                    cap = (cap or '').replace('\n', ' ').strip()
                     if cap:
-                        body = '**%s**\n\n%s' % (cap.replace('\n', ' ').strip(), body)
+                        # The badge `number_table_captions` put in front is
+                        # bold already. Wrapped in bold again, the DOCX of
+                        # 23 of 25 corpus books printed
+                        # `****표 32 (Table 32)** ...**`, asterisks included.
+                        if not cap.startswith('**'):
+                            cap = '**%s**' % cap
+                        body = '%s\n\n%s' % (cap, body)
                 if t.get('notes'):
                     note = _latex_fragment_to_markdown(t['notes'], pandoc, work,
                                                        'note%d.tex' % n)
@@ -1537,6 +1940,7 @@ def expand_raw_latex_tables(md_text, pandoc=None, math_mode='mathml',
             html = mark_body_rules(html, t['bare'])
             html, _shaded = mark_shaded_rows(html, t['bare'])
             shaded_rows += _shaded
+            html = mark_column_rules(html, t['bare'])
             html, _groups = split_row_groups(html, t['bare'])
             html, _symbols = simplify_symbol_math(html)
             # A paper table can carry ten columns; at body size that wraps every
@@ -1586,4 +1990,15 @@ def expand_raw_latex_tables(md_text, pandoc=None, math_mode='mathml',
     if shaded_rows:
         print("Raw LaTeX tables: %d row(s) the paper shades marked as its own"
               % shaded_rows)
-    return ''.join(pieces), converted, failed
+    # What a commented-out float boundary leaves between two tables. ResNet
+    # writes `%\end{table}` / `%\begin{table}[t]` between two of its tables;
+    # each float took its `\begin`/`\end`, and the bare `%` in front printed
+    # as a line of its own. Never prose: nothing writes a lone `%` line --
+    # except a code listing, which is left alone.
+    parts = _CODE_FENCE_RE.split(''.join(pieces))
+    return (''.join(p if p.startswith('```') else _LONE_PERCENT_RE.sub('', p)
+                    for p in parts), converted, failed)
+
+
+_LONE_PERCENT_RE = re.compile(r'(?m)^[ \t]*%[ \t]*\n')
+_CODE_FENCE_RE = re.compile(r'(?ms)(^```.*?^```[ \t]*$)')

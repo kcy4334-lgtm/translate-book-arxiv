@@ -26,6 +26,52 @@ def page(text):
     return '<html><body><p>%s</p></body></html>' % text
 
 
+class NotationThePaperPrints(unittest.TestCase):
+    """ViT's `ViT-B/\\{16,32\\}`, VAE's `\\{0.01, 0.02, 0.1\\}` and the bars of
+    its `D_{KL}(q || p)` are on the page because the paper put them there."""
+
+    def test_an_escaped_brace_set_is_the_papers_own(self):
+        source = r'models ViT-B/\{16,32\} with steps \{0.01, 0.02, 0.1\}'
+        found = lp.candidates(lp.visible(page(
+            'models ViT-B/{16,32} with steps {0.01, 0.02, 0.1}')), source)
+        self.assertEqual(dict(found), {})
+
+    def test_a_bare_brace_is_still_markup(self):
+        found = lp.candidates(lp.visible(page('see {-2em}here')),
+                              r'see \vspace{-2em}here')
+        self.assertIn('{-2em}here', found)
+
+    def test_a_formula_bar_in_rendered_math_letters(self):
+        found = lp.candidates('−DKL(q\U0001D753(\U0001D49B)||p\U0001D73D(\U0001D49B))')
+        self.assertEqual(dict(found), {})
+
+    def test_an_approximate_number_is_prose(self):
+        found = lp.candidates('it takes ~65 hours, or ~0.01 s')
+        self.assertEqual(dict(found), {})
+
+    def test_a_printed_backslash_is_the_papers_own(self):
+        # gpt3's dataset example quotes "(\displaystyle N=mg)".
+        source = r'that is, N = m g ({\textbackslash}displaystyle N=mg), where'
+        found = lp.candidates('that is, N = m g (\\displaystyle N=mg), where', source)
+        self.assertEqual(dict(found), {})
+        self.assertIn('\\frac', lp.candidates('see \\frac here', source))
+
+    def test_a_printed_tilde_is_the_papers_own(self):
+        source = r'Reionization with z\~{}6 Quasars'
+        self.assertEqual(dict(lp.candidates('Reionization with z~6 Quasars',
+                                            source)), {})
+
+    def test_a_share_under_a_bound_is_prose(self):
+        # PaLM's language table: "Perl <0.1%".
+        self.assertEqual(dict(lp.candidates('Perl <0.1% Ruby >=2.5')), {})
+
+    def test_a_leaked_tie_is_still_flagged(self):
+        self.assertIn('section~', lp.candidates('see section~ above'))
+
+    def test_a_bar_in_plain_text_is_still_flagged(self):
+        self.assertIn('a||b', lp.candidates('see a||b here'))
+
+
 class LeaksThatReachedAPage(unittest.TestCase):
     """Each of these printed to a reader in a real build."""
 
@@ -47,6 +93,17 @@ class LeaksThatReachedAPage(unittest.TestCase):
 
     def test_a_citation_key(self):
         self.assertTrue(self.flagged('앞서 [@knuth1984] 참조'))
+
+    def test_a_style_command_printed_in_code(self):
+        # gpt3's prompts, sixteen times.
+        html = ('<p><code>\\color{gray}Poor English input</code> and '
+                '<code>x = y</code></p>')
+        self.assertEqual(dict(lp.styled_code(html)), {'\\color{gray}': 1})
+
+    def test_a_cref_key_pandoc_printed(self):
+        # PaLM's table captions, fourteen times.
+        self.assertIn('[fig:contd_training_results]', self.flagged(
+            'corresponding to [fig:contd_training_results]. Average'))
 
     def test_a_fenced_div(self):
         self.assertIn(':::', self.flagged('본문\n:::\n다음'))

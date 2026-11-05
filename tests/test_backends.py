@@ -48,6 +48,22 @@ class LayoutDirectivesMustNotReachTheReader(unittest.TestCase):
             'x `\\vspace{2mm}\\textbf{Important}`{=latex} y')
         self.assertIn('Important', got)
 
+    def test_a_trailing_space_and_page_matter_go(self):
+        # gpt3's `\footnotesize `, unet's `\frontmatter\pagestyle{headings}`.
+        self.assertEqual(arxiv_backend.clean_raw_inline_latex(
+            'a `\\footnotesize `{=latex}b `\\frontmatter          `{=latex} '
+            '`\\pagestyle{headings}`{=latex}c'), 'a b  c')
+
+    def test_an_index_entry_goes(self):
+        # randmat: `\index{Net}\index{Covering numbers}` before a definition.
+        self.assertEqual(arxiv_backend.clean_raw_inline_latex(
+            '*`\\index{Net}\\index{Covering numbers}`{=latex} Let x'), '* Let x')
+
+    def test_space_is_a_space(self):
+        # PaLM: `PaLM\space 540B`.
+        self.assertEqual(arxiv_backend.clean_raw_inline_latex(
+            'PaLM `\\space `{=latex}$540$B'), 'PaLM  $540$B')
+
     def test_a_reference_still_keeps_its_label(self):
         got = arxiv_backend.clean_raw_inline_latex(
             'see `\\ref{fig:one}`{=latex} there')
@@ -412,6 +428,34 @@ class BibliographyErrorGuidanceTests(unittest.TestCase):
         self.assertIn('will not help', out)
         self.assertIn('re-unpacked on every run', out)
         self.assertNotIn('and re-run', out)
+
+    def test_a_heap_ceiling_is_explained(self):
+        # higgs_atlas's pandoc grew to 160 GB on two macros calling each other.
+        result, out = self._run('pandoc.exe: Heap exhausted;')
+        self.assertIsNone(result)
+        self.assertIn('ceiling', out)
+        self.assertIn('call each other', out)
+
+    def test_pandoc_runs_under_a_heap_ceiling(self):
+        seen = []
+
+        class Recorder(object):
+            def convert_text(self, *_a, **kw):
+                seen.append(kw.get('extra_args'))
+                return ''
+
+        saved = sys.modules.get('pypandoc')
+        sys.modules['pypandoc'] = Recorder()
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                arxiv_backend.latex_to_markdown('BODY', '/tmp/x', '/tmp/x')
+        finally:
+            if saved is None:
+                del sys.modules['pypandoc']
+            else:
+                sys.modules['pypandoc'] = saved
+        args = seen[0]
+        self.assertEqual(args[:3], ['+RTS', '-M4g', '-RTS'])
 
     def test_another_failure_keeps_the_plain_message(self):
         """The advice is only right for a bibliography, so it must not appear

@@ -18,17 +18,24 @@ and return (ok, metadata_dict). Everything downstream (chunking, manifest,
 translation, merge) is unchanged.
 """
 
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.error
 import urllib.request
 
+import drawn_figures
+import halign_tables
+import latex_rows
 import math_guard
+import math_tabulars
 import paper_macros
+from build_common import _balanced_group as _balanced_brace, _in_latex_comment
 
 for _stream in (sys.stdout, sys.stderr):
     try:
@@ -125,16 +132,10 @@ _TITLE_DROP_CMDS = ('thanks', 'footnote', 'IEEEmembership', 'inst',
 
 
 def _balanced_arg(text, brace_at):
-    """Contents of the {...} group opening at brace_at, or None."""
-    depth = 0
-    for i in range(brace_at, len(text)):
-        if text[i] == '{':
-            depth += 1
-        elif text[i] == '}':
-            depth -= 1
-            if depth == 0:
-                return text[brace_at + 1:i]
-    return None
+    """Contents of the {...} group opening at brace_at, or None. Escaped
+    braces are characters (`build_common._balanced_group`)."""
+    end = _balanced_brace(text, brace_at)
+    return text[brace_at + 1:end - 1] if end > 0 else None
 
 
 def clean_latex_title(raw):
@@ -189,8 +190,52 @@ def sectionize_front_matter(tex):
         return repl
 
     tex = _ABSTRACT_ENV_RE.sub(to_section('Abstract'), tex)
+    had_environment = count > 0
     tex = _KEYWORDS_ENV_RE.sub(to_section('Index Terms'), tex)
+    if not had_environment:
+        tex, moved = _abstract_command_to_section(tex)
+        count += moved
     return tex, count
+
+
+_ABSTRACT_CMD_RE = re.compile(r'\\abstract\s*\{')
+# What may stand in front of `\abstract{` when the line DEFINES the command
+# rather than uses it: `\newcommand\abstract{...}` must stay where it is.
+_DEFINES_RE = re.compile(r'\\(?:(?:re)?newcommand|providecommand|def|let)\*?\s*\{?\s*$')
+_MAKETITLE_RE = re.compile(r'\\maketitle\b')
+
+
+def _abstract_command_to_section(tex):
+    r"""Move an abstract given as `\abstract{...}` into the body as a section.
+
+    Some classes take the abstract as a command in the preamble and print it
+    from `\maketitle`: muxlab.cls defines `\renewcommand{\abstract}[1]{\def
+    \abstracttext{#1}}`. pandoc reads no class file, so the text never reached
+    the body, and the finished book of 2609.11801, shipped as the repository's
+    demo, opened at the authors and went straight to Figure 1. The section
+    goes right after `\maketitle`, where the class would have printed it, or
+    at the start of the body when there is none. Returns (tex, moved).
+    """
+    for m in _ABSTRACT_CMD_RE.finditer(tex):
+        line_start = tex.rfind('\n', 0, m.start()) + 1
+        before = tex[line_start:m.start()]
+        if re.search(r'(?<!\\)%', before) or _DEFINES_RE.search(before):
+            continue
+        brace = m.end() - 1
+        body = _balanced_arg(tex, brace)
+        if body is None or not body.strip():
+            continue
+        end = brace + len(body) + 2
+        section = '\\section*{Abstract}\n%s\n' % body.strip()
+        begin = tex.find('\\begin{document}')
+        if begin == -1 or m.start() > begin:
+            return tex[:m.start()] + section + tex[end:], 1
+        tex = tex[:m.start()] + tex[end:]
+        begin = tex.find('\\begin{document}')
+        title = _MAKETITLE_RE.search(tex, begin)
+        at = title.end() if title else begin + len('\\begin{document}')
+        return tex[:at] + '\n' + section + tex[at:], 1
+    return tex, 0
 
 
 def extract_latex_title(tex):
@@ -203,7 +248,26 @@ def extract_latex_title(tex):
 
 
 _AUTHOR_SEP_RE = re.compile(
-    r'\\(?:and|AND|And)\b|\\quad\b|\\qquad\b|\\hspace\*?\s*\{[^{}]*\}|,')
+    r'\\(?:and|AND|And)\b|\\quad\b|\\qquad\b|\\hspace\*?\s*\{[^{}]*\}')
+# Names within one line of an entry. Split per LINE, not over the whole
+# block: a comma in the affiliation line below the names made
+# "Technische Universität Darmstadt" an author, and Sentence-BERT's whole
+# list was refused for it. The word `and` joins two names as often as
+# `\and` does: "Nils Reimers and Iryna Gurevych".
+# Spacing between names is a separator too: DeeR-VLA writes `~~~`, AlphaQ
+# `\enspace`, 2609.11801 `,\;\;`. Unsplit, four names read as one person of
+# eight words and the whole list was refused.
+_AUTHOR_NAME_SEP_RE = re.compile(
+    r',|\s+and\s+|~{2,}|\\(?:enspace|enskip)\b|\\;')
+# Spacing and marks that carry no name, gone before anything is split: the
+# comma in ViT's `$^{*,\dagger}$` cut a mark in half, and `\vspace{1mm}`
+# left "1mm" behind as a name with a digit in it. A colour or a font switch
+# names nothing either: `\color{muxfg}` left "muxfg" in front of a name.
+_AUTHOR_SPACING_RE = re.compile(
+    r'\$[^$]*\$|\\vspace\*?\s*\{[^{}]*\}|\\centerline\b'
+    r'|\\color\s*(?:\[[^\]]*\])?\s*\{[^{}]*\}'
+    r'|\\(?:sffamily|rmfamily|ttfamily|bfseries|mdseries|itshape|upshape'
+    r'|normalsize|small|large|Large)\b')
 # Inside one author entry the NAME is the first line; `\\` starts the
 # affiliation and the e-mail. Gluing the lines together produced
 # "Ashish Vaswani Google Brain avaswani@google.com" as a person.
@@ -217,6 +281,35 @@ _NOT_A_PERSON_RE = re.compile(
     r'|Corporation|Inc\b|Ltd\b|LLC\b|GmbH|Google|Microsoft|Meta\b|OpenAI'
     r'|DeepMind|Huawei|Amazon|Apple\b|Berkeley|Stanford|MIT\b|CMU\b)',
     re.IGNORECASE)
+# Words that end a line of names further down the block. Not refused on the
+# first line, where "The Planck team" is the author the paper names.
+_NOT_A_NAME_LINE_RE = re.compile(r'\b(?:Team|Group|Labs|AI)\b')
+# Lower-case words a family name may start with.
+_NAME_PARTICLES = {'van', 'von', 'der', 'den', 'de', 'del', 'della', 'da',
+                   'di', 'du', 'la', 'le', 'bin', 'al', 'el', 'dos', 'das',
+                   'ter', 'zu'}
+
+
+def _bare_author(part):
+    """One name fragment with its markup and stray marks gone."""
+    part = re.sub('[^]*', ' ', part)    # `_encode_marks`
+    return ' '.join(_AUTHOR_MARKUP_RE.sub(' ', part).split()).strip(' .,;*†‡§:')
+
+
+def _reads_as_a_name(part):
+    """Does this fragment, alone, read as a person's name?
+
+    Only used to decide whether a LATER line of an author block is still
+    names. Strict on purpose: a line that fails ends the list there.
+    """
+    bare = _bare_author(part)
+    words = bare.split()
+    if not 2 <= len(words) <= 6 or _NOT_A_PERSON_RE.search(bare) \
+            or _NOT_A_NAME_LINE_RE.search(bare):
+        return False
+    if re.search(r'[\d@\\:()]', bare):
+        return False
+    return all(w[0].isupper() or w.lower() in _NAME_PARTICLES for w in words)
 # A note that carries its own argument, removed FIRST so that a comma inside
 # `\thanks{Room 2D-149, Murray Hill}` cannot split one author into two.
 # Longest name first. Alternation is ordered, so `footnote` in front of
@@ -238,57 +331,372 @@ _AUTHOR_MARKUP_RE = re.compile(
     r'|\$[^$]*\$|\{|\}|~|\\,|\\ |\^\{[^{}]*\}|\^\S')
 
 
+# Marks are kept through the parse, so a name can be matched to the
+# affiliation that carries the same mark. Encoded in private-use characters,
+# commas included, so no separator and no markup pattern below touches them.
+_MARK_OPEN, _MARK_CLOSE, _MARK_COMMA = '\ue010', '\ue011', '\ue012'
+_MARK_IN_TEXT_RE = re.compile('%s([^%s]*)%s' % (_MARK_OPEN, _MARK_CLOSE,
+                                                _MARK_CLOSE))
+_MARK_SYMBOLS = (('ddagger', '‡'), ('ddag', '‡'), ('dagger', '†'),
+                 ('dag', '†'), ('circ', '∘'), ('ast', '*'), ('star', '⋆'),
+                 ('S', '§'), ('P', '¶'), ('sharp', '♯'), ('natural', '♮'),
+                 ('flat', '♭'), ('diamondsuit', '♢'), ('diamond', '◇'),
+                 ('heartsuit', '♡'), ('spadesuit', '♠'), ('clubsuit', '♣'),
+                 ('Letter', '✉'))
+_MARK_CMD_RE = re.compile(
+    r'\\textsuperscript\s*\{((?:[^{}]|\{[^{}]*\})*)\}'
+    r'|\\inst\s*\{([^{}]*)\}'
+    r'|\$\s*((?:[^$\\]|\\.)*?)\s*\$')
+_IS_MARK_RE = re.compile(r'[0-9a-z*†‡∘⋆§¶♯♮♭♢◇♡♠♣✉,]+')
+
+
+def _mark_text(raw):
+    r"""`\normalfont 1,2,3` -> `1,2,3`; `^{*,\dagger}` -> `*,†`."""
+    text = raw
+    for cmd, char in _MARK_SYMBOLS:
+        text = re.sub(r'\\%s(?![A-Za-z])' % cmd, char, text)
+    # `$` too: 2609.11801 marks its first author `\textsuperscript{1,$*$}`.
+    text = re.sub(r'\\[A-Za-z]+|\\[,;:! ]|[{}^\s~$]', '', text)
+    return text
+
+
+def _encode_marks(block):
+    """Each author or affiliation mark in `block` as a placeholder."""
+    def swap(m):
+        raw = m.group(1) if m.group(1) is not None else (
+            m.group(2) if m.group(2) is not None else m.group(3))
+        mark = _mark_text(raw)
+        if not _IS_MARK_RE.fullmatch(mark or ''):
+            return m.group(0)
+        return _MARK_OPEN + mark.replace(',', _MARK_COMMA) + _MARK_CLOSE
+    return _MARK_CMD_RE.sub(swap, block)
+
+
+def _split_marks(text):
+    """(text without marks, [mark, ...])."""
+    marks = [m.replace(_MARK_COMMA, ',').strip(',')
+             for m in _MARK_IN_TEXT_RE.findall(text)]
+    marks = [m for m in marks if m]
+    return _MARK_IN_TEXT_RE.sub(' ', text), marks
+
+
+# TeX's spellings of letters a name needs: `{\L}ukasz`, `\.{I}smail`,
+# `Schr\"odinger`. Left as they were, the backslash refused Attention's whole
+# author list over Łukasz Kaiser.
+_TEX_LETTERS = {'L': 'Ł', 'l': 'ł', 'O': 'Ø', 'o': 'ø', 'ss': 'ß',
+                'AA': 'Å', 'aa': 'å', 'AE': 'Æ', 'ae': 'æ', 'OE': 'Œ',
+                'oe': 'œ', 'i': 'ı', 'j': 'ȷ'}
+_TEX_ACCENTS = {"'": '\u0301', '`': '\u0300', '^': '\u0302', '"': '\u0308',
+                '~': '\u0303', '=': '\u0304', '.': '\u0307', 'u': '\u0306',
+                'v': '\u030c', 'H': '\u030b', 'c': '\u0327', 'k': '\u0328',
+                'r': '\u030a'}
+_TEX_LETTER_RE = re.compile(
+    r'\{\\(%s)\}|\\(%s)(?:\{\}|(?![A-Za-z]))'
+    % (('|'.join(sorted(_TEX_LETTERS, key=len, reverse=True)),) * 2))
+# Each spelling with its own braces, never an optional brace on either side:
+# `\{?` took the brace of the `\textbf{` in front, and `\textbf{\.{I}smail}`
+# came out `\textbfİsmail}`.
+_TEX_ACCENT_RE = re.compile(
+    r'\{\\([\'`^"~=.])\s*([A-Za-zıȷ])\}'            # {\'e}
+    r'|\\([\'`^"~=.])\s*\{([A-Za-zıȷ])\}'           # \'{e}
+    r'|\\([\'`^"~=.])([A-Za-zıȷ])'                  # \'e
+    r'|\{\\([uvHckr])\s+([A-Za-zıȷ])\}'             # {\v s}
+    r'|\\([uvHckr])\s*\{([A-Za-zıȷ])\}'             # \v{s}
+    r'|\\([uvHckr])\s([A-Za-zıȷ])')                 # \v s
+
+
+def tex_letters_to_unicode(text):
+    r"""`{\L}ukasz \.{I}lkan Schr\"odinger` -> `Łukasz İlkan Schrödinger`."""
+    import unicodedata
+    text = _TEX_LETTER_RE.sub(
+        lambda m: _TEX_LETTERS[m.group(1) or m.group(2)], text)
+
+    def accent(m):
+        groups = m.groups()
+        at = next(i for i in range(0, len(groups), 2) if groups[i])
+        mark, base = groups[at], groups[at + 1]
+        base = {'ı': 'i', 'ȷ': 'j'}.get(base, base)
+        return unicodedata.normalize('NFC', base + _TEX_ACCENTS[mark])
+    return _TEX_ACCENT_RE.sub(accent, text)
+
+
+# An affiliation line that is something else: an e-mail, a note on equal
+# contribution, a link.
+_NOT_AN_AFFILIATION_RE = re.compile(
+    r'(?i)equal(?:ly)?\s+(?:contribut|advis)|corresponding|work\s+(?:done|'
+    r'performed)|^\s*$')
+_EMAIL_GROUP_RE = re.compile(
+    r'\\(?:texttt|url|href|textsf|tt)\s*\{(?:[^{}]|\{[^{}]*\})*@'
+    r'(?:[^{}]|\{[^{}]*\})*\}(?:\s*\{(?:[^{}]|\{[^{}]*\})*\})?'
+    r'|\{\\tt\b(?:[^{}]|\{[^{}]*\})*@(?:[^{}]|\{[^{}]*\})*\}'
+    r'|\\?\{?[\w.,~\s\\-]*\\?\}?@[\w.-]+')
+_AFFIL_NOISE_RE = re.compile(
+    r'\\color\s*\{[^{}]*\}|\\(?:vspace|hspace)\*?\s*\{[^{}]*\}'
+    r'|^\s*\[[^\]]*\]|\\[A-Za-z]+\*?|[{}$~]')
+
+
+def _tex_group(tex, open_at):
+    r"""The body of the `{...}` at `open_at`, read as TeX reads it, or None.
+
+    Comments do not count and neither does an escaped brace. A brace count
+    that took both ran spectre's `\author{}` on through `\title{}` and the
+    whole abstract: a commented-out line in it holds `\{\href{...}`.
+    `tex` must be comment-stripped (`paper_macros.strip_comments`).
+    """
+    close = paper_macros._group_end(tex, open_at)
+    return tex[open_at + 1:close - 1] if close > 0 else None
+
+
+def _renewed_body(tex, name):
+    r"""The body of `\renewcommand{\name}{...}`, or None."""
+    m = re.search(r'\\(?:re)?newcommand\s*\{?\\%s\}?\s*\{' % name, tex)
+    return _tex_group(tex, m.end() - 1) if m else None
+
+
+def _title_entries(tex):
+    r"""[(name parts, affiliation lines)] per author entry, or None.
+
+    The one parse both `extract_latex_authors` and `read_title_block` read,
+    so the names on the title page and in the metadata cannot disagree.
+    Marks are placeholders here (`_encode_marks`).
+
+    Two places a paper writes its author block: `\author{}` and a class's own
+    list macros (muxlab's `\authorlist` and `\affiliationlist`, which
+    2609.11801 fills with `\renewcommand`).
+    """
+    tex = paper_macros.strip_comments(tex)
+    listed = _renewed_body(tex, 'authorlist')
+    if listed is not None:
+        block, extra = listed, _renewed_body(tex, 'affiliationlist') or ''
+    else:
+        m = re.search(r'\\author\s*(?:\[[^\]]*\])?\s*\{', tex)
+        if not m:
+            return None
+        block = _tex_group(tex, tex.index('{', m.end() - 1)) or ''
+        extra = ''
+    entries = []
+    for part, is_affiliations in ((block, False), (extra, True)):
+        part = re.sub(r'(?m)^\s*%.*$', '', part)          # a commented-out line
+        part = re.sub(r'(?m)(?<!\\)%.*$', '', part)       # a line-end comment
+        part = tex_letters_to_unicode(_encode_marks(part))
+        part = _AUTHOR_NOTE_RE.sub(' ', part)
+        part = _AUTHOR_SPACING_RE.sub(' ', part)
+        if is_affiliations:
+            entries.append(([], _AUTHOR_LINE_RE.split(part)))
+            continue
+        for entry in _AUTHOR_SEP_RE.split(part):
+            names, affiliations = [], []
+            # The names come first in the entry; then where they work and
+            # how to reach them. The first line is always names (and is
+            # refused below if it is not). A later line is names only if
+            # every part of it reads as one: ViT sets twelve names over
+            # three centred lines and CafeQ seven over two, and stopping
+            # after the first line printed four of each -- a list missing
+            # someone, which is as wrong as a false name. The first line
+            # that is anything else -- an affiliation, an address, a note
+            # on equal contribution -- ends the names.
+            lines = _AUTHOR_LINE_RE.split(entry)
+            for index, line in enumerate(lines):
+                line = re.sub(r'^\s*\[[^\]]*\]', '', line)   # `\\[2pt]`
+                # A name carries its mark after it, an affiliation before it.
+                # VLA-Adapter spaces its affiliations with `\quad` as it does
+                # its names, so `$^{5}$State Key Laboratory` arrived as an
+                # entry of its own and refused the whole list as a name.
+                if not index and _LEADING_MARK_RE.match(line):
+                    affiliations = lines
+                    break
+                parts = _AUTHOR_NAME_SEP_RE.split(line)
+                if index and not all(_reads_as_a_name(p) for p in parts
+                                     if _bare_author(p)):
+                    affiliations = lines[index:]
+                    break
+                names.extend(parts)
+            entries.append((names, affiliations))
+    return entries
+
+
+_LEADING_MARK_RE = re.compile(r'[\s{}]*(?:\\[A-Za-z]+\*?\s*)*')
+
+
+def _clean_name(part):
+    """(name, marks) for one name fragment."""
+    text, marks = _split_marks(part)
+    name = ' '.join(_AUTHOR_MARKUP_RE.sub(' ', text).split())
+    return name.strip(' .,;*†‡§'), marks
+
+
+def _checked_names(parts):
+    r"""[(name, marks)], or None when any fragment is not a name.
+
+    It looked like a name and did not come out as one -- a digit or a
+    backslash means markup survived the strip. Refuse the WHOLE list:
+    `Sherjil Ozair` carries a dagger, and dropping just that one printed
+    seven of GAN's eight authors. A list missing someone is as wrong as one
+    naming the wrong person, and it is harder to notice.
+    """
+    out, seen = [], set()
+    for part in parts:
+        name, marks = _clean_name(part)
+        if _NOT_A_PERSON_RE.search(name):
+            # An institution where a person should be. Refusing costs the
+            # title page nothing it does not already lack; printing it would
+            # put a false name on a book (K121's lesson in another costume).
+            return None
+        # Nothing but punctuation or spacing: not a name, and not a failure.
+        if not name or not re.search(r'[A-Za-zÀ-ɏ]', name):
+            continue
+        if re.search(r'\d|\\', name) or len(name) > 60 \
+                or len(name.split()) > 6:
+            return None
+        if name not in seen:
+            seen.add(name)
+            out.append((name, marks))
+    return out
+
+
 def extract_latex_authors(tex):
     r"""The paper's author names, from `\author{}` or `\icmlauthor{}`. '' if none.
 
     The title page falls back to "Unknown Author" whenever the source PDF has
     no author metadata, which arXiv's GenPDF routinely omits — eight finished
     books say it, and every one of them has the names sitting in its own
-    flat.tex. This does not try to parse an author BLOCK, only to recover the
-    names from it: affiliations, footnote marks and superscripts are markup and
-    come off.
+    flat.tex. Marks and affiliations come off here; `read_title_block` keeps
+    them.
     """
     tex = tex or ''
     icml = re.findall(r'\\icmlauthor\s*\{((?:[^{}]|\{[^{}]*\})*)\}', tex)
     if icml:
-        names = icml
+        parts = icml
     else:
-        m = re.search(r'\\author\s*(?:\[[^\]]*\])?\s*\{', tex)
-        if not m:
+        entries = _title_entries(tex)
+        if entries is None:
             return ''
-        block = _balanced_arg(tex, tex.index('{', m.end() - 1)) or ''
-        block = re.sub(r'(?m)^\s*%.*$', '', block)     # a commented-out author
-        block = _AUTHOR_NOTE_RE.sub(' ', block)
-        names = []
-        for entry in _AUTHOR_SEP_RE.split(block):
-            # The name is the first line of the entry; the rest is where they
-            # work and how to reach them.
-            names.append(_AUTHOR_LINE_RE.split(entry)[0])
+        parts = [p for names, _aff in entries for p in names]
+    names = _checked_names(parts)
+    return '; '.join(name for name, _marks in names) if names else ''
+
+
+# What follows the names and is not an affiliation: a project page, a
+# dedication (higgs_atlas), IEEE's "X and Y are with Z" note (TinyVLA).
+_NOT_AN_AFFILIATION_TEXT_RE = re.compile(
+    r'(?i)^(?:https?://|www\.)|^\S+\.(?:com|org|net|edu|io|de)\S*$'
+    r'|\b(?:is|are)\s+with\b|\bdedicated\b')
+
+
+def _note_of(line):
+    """A note line (`$^*$equal technical contribution`) as text, marks inline."""
+    text = _MARK_IN_TEXT_RE.sub(
+        lambda m: m.group(1).replace(_MARK_COMMA, ','), line)
+    return ' '.join(_AFFIL_NOISE_RE.sub(' ', text).split()).strip(' ,;:')
+
+
+def _affiliations_of(lines, notes=None):
+    """[(marks, text)] from the lines after an entry's names.
+
+    A line that is a note on the authors (equal contribution, corresponding
+    author) goes to `notes` instead, when given: ViT marks authors `*` and
+    a dagger and says what they mean on a line of its own.
+
+    A marked affiliation runs until the next mark, over several lines if the
+    paper wraps it (2609.11716's first). Unmarked lines are one affiliation
+    together: VAE's `Machine Learning Group \\ Universiteit van Amsterdam`
+    is one place, not two.
+    """
     out = []
-    for name in names:
-        name = ' '.join(_AUTHOR_MARKUP_RE.sub(' ', name).split())
-        name = name.strip(' .,;*†‡§')
-        if _NOT_A_PERSON_RE.search(name):
-            # An institution where a person should be. Refusing costs the
-            # title page nothing it does not already lack; printing it would
-            # put a false name on a book (K121's lesson in another costume).
-            return ''
-        # Nothing but punctuation or spacing: not a name, and not a failure.
-        if not name or not re.search(r'[A-Za-zÀ-ɏ]', name):
+    for line in lines:
+        line = _EMAIL_GROUP_RE.sub(' ', line)
+        if _NOT_AN_AFFILIATION_RE.search(_MARK_IN_TEXT_RE.sub('', line)):
+            note = _note_of(line)
+            if notes is not None and note and note not in notes:
+                notes.append(note)
             continue
-        # It looked like a name and did not come out as one — a digit or a
-        # backslash means markup survived the strip. Refuse the WHOLE list:
-        # `Łukasz Kaiser` is written `{\L}ukasz Kaiser` and `Sherjil Ozair`
-        # carries a dagger, and dropping just those two printed seven of
-        # Attention's eight authors and seven of GAN's eight. A list missing
-        # someone is as wrong as one naming the wrong person, and it is harder
-        # to notice.
-        if re.search(r'\d|\\', name) or len(name) > 60 \
-                or len(name.split()) > 6:
-            return ''
-        if name not in out:
-            out.append(name)
-    return '; '.join(out)
+        # A line can carry several, each opened by its mark:
+        # `^1 Department of Automation ~~~ ^2 ByteDance`.
+        pieces = re.split('(%s[^%s]*%s)' % (_MARK_OPEN, _MARK_CLOSE,
+                                             _MARK_CLOSE), line)
+        mark = None
+        for piece in pieces:
+            if piece.startswith(_MARK_OPEN):
+                mark = piece[1:-1].replace(_MARK_COMMA, ',').strip(',')
+                continue
+            text = ' '.join(_AFFIL_NOISE_RE.sub(' ', piece).split())
+            text = text.strip(' ,;:·')
+            if not re.search(r'[A-Za-zÀ-ɏ]{2}', text) \
+                    or _NOT_AN_AFFILIATION_TEXT_RE.search(text) \
+                    or len(text.split()) > 20:
+                continue
+            if mark is None and out:
+                # No mark of its own: it continues the one before it.
+                out[-1] = (out[-1][0], out[-1][1] + ', ' + text)
+            else:
+                out.append((mark or '', text))
+            mark = None
+    return out
+
+
+def read_title_block(tex):
+    r"""{'authors': [(name, marks)], 'affiliations': [(mark, text)],
+    'notes': [text]}, or None.
+
+    The affiliations reached no page: pandoc reads `\author{}` as metadata
+    and drops it, and the title page was built from the names alone. Seven
+    of the corpus papers lost every affiliation that way, among them
+    2609.11801, whose seven institutions an agent then typed in by hand.
+
+    Marks are the paper's own (`\textsuperscript{1}`, `$^{*,\dagger}$`,
+    `\inst{1}`). A paper that writes each author's affiliation under their
+    name with no marks (Attention, VAE) gets numbers, one per distinct
+    affiliation, and none at all when every author shares one. None when the
+    names cannot be read, as `extract_latex_authors` refuses them.
+    """
+    entries = _title_entries(tex or '')
+    if not entries:
+        return None
+    authors, affiliations, owners, notes = [], [], [], []
+    for names, lines in entries:
+        checked = _checked_names(names)
+        if checked is None:
+            return None
+        found = _affiliations_of(lines, notes)
+        if checked:
+            authors.extend(checked)
+            owners.append((len(authors) - len(checked), len(authors), found))
+        elif found and owners:
+            # An entry split by spacing before its affiliation, as Attention
+            # writes `Aidan N. Gomez\hspace{1.7mm}\thanks{..}\\ University of
+            # Toronto`: the affiliation is the previous name's.
+            start, stop, before = owners[-1]
+            owners[-1] = (start, stop, before + found)
+        else:
+            owners.append((len(authors), len(authors), found))
+        affiliations.extend(found)
+    if not authors:
+        return None
+    marked = any(mark for mark, _text in affiliations)
+    distinct = []
+    for _mark, text in affiliations:
+        if text not in distinct:
+            distinct.append(text)
+    if marked or len(distinct) <= 1:
+        unique = []
+        for item in affiliations:
+            if item not in unique:
+                unique.append(item)
+        return {'authors': authors, 'affiliations': unique, 'notes': notes}
+    # Unmarked and not shared: number each distinct affiliation, and give
+    # each author the numbers of the affiliations written under them.
+    numbered = [(str(i), text) for i, text in enumerate(distinct, 1)]
+    number = {text: str(i) for i, text in enumerate(distinct, 1)}
+    authors = [list(a) for a in authors]
+    for start, stop, found in owners:
+        marks = []
+        for _m, text in found:
+            if number[text] not in marks:
+                marks.append(number[text])
+        for author in authors[start:stop]:
+            author[1] = marks + author[1]
+    return {'authors': [tuple(a) for a in authors],
+            'affiliations': numbered, 'notes': notes}
 
 
 def read_pdf_text(pdf_path):
@@ -577,20 +985,41 @@ def flatten_tex(path, root, seen=None, depth=0):
     return '\n'.join(out)
 
 
-def inline_bibliography(tex, root):
+def pick_bbl(root, main_tex=None):
+    r"""The `.bbl` LaTeX reads for this paper, or None.
+
+    LaTeX reads `\jobname.bbl`: the main file's name with `.bbl`. The first
+    `.bbl` an os.walk met was taken instead; bert ships `lumiere.bbl` beside
+    `main.bbl` and got `lumiere.bbl` (identical content, by luck). Several
+    with none named after the main file: sorted first, with a warning.
+    """
+    found = []
+    for dirpath, _dirs, files in os.walk(root):
+        found.extend(os.path.join(dirpath, fn) for fn in files
+                     if fn.lower().endswith('.bbl'))
+    if not found:
+        return None
+    if main_tex:
+        stem = os.path.splitext(os.path.basename(main_tex))[0].lower()
+        named = sorted(p for p in found
+                       if os.path.splitext(os.path.basename(p))[0].lower() == stem)
+        if named:
+            return named[0]
+    found.sort()
+    if len(found) > 1:
+        print("Warning: %d .bbl files and none named after %s; using %s"
+              % (len(found), os.path.basename(main_tex or 'the main file'),
+                 os.path.basename(found[0])))
+    return found[0]
+
+
+def inline_bibliography(tex, root, main_tex=None):
     r"""Replace \bibliography{...} with the compiled .bbl, when one shipped.
 
     pandoc reads a thebibliography environment into a real list, so this is what
     keeps the reference section from vanishing.
     """
-    bbl = None
-    for dirpath, _dirs, files in os.walk(root):
-        for fn in files:
-            if fn.lower().endswith('.bbl'):
-                bbl = os.path.join(dirpath, fn)
-                break
-        if bbl:
-            break
+    bbl = pick_bbl(root, main_tex)
     if not bbl:
         return tex
 
@@ -621,12 +1050,17 @@ _CITE_TOKEN_RE = re.compile(r'(?<!\\)\[@([^\]\n]{1,400})\]')
 # Ends on an alphanumeric so sentence punctuation is not eaten.
 _BARE_CITE_RE = re.compile(
     r'(?<![\[\w@\\.])@([A-Za-z][A-Za-z0-9_:.\-]{1,120}[A-Za-z0-9])')
-# `Adepu et al. (2024) (Ashkboos et al. 2024b)` -- one citation that arrived
-# split. The second half must itself carry a year, so an ordinary
-# parenthetical aside after a date is never swallowed.
-_ADJACENT_CITE_RE = re.compile(
-    r'([A-Z][A-Za-z.&\\ ]{1,40}?)[ ]*\(((?:19|20)\d{2}[a-z]?)\)'
-    r'[ ]*\(([^()\n]{3,140}?(?:19|20)\d{2}[a-z]?)\)')
+# `\citet{a, b, c}`: pandoc writes the first key bare and the rest bracketed,
+# `@a [@b; @c]`. It is one author-in-text list, which natbib prints
+# "A (2024); B (2024b)". Resolved as two separate citations and then glued,
+# CafeQ read "(Adepu et al. 2024; Ashkboos et al. 2024b)", ViT read
+# "Kolesnikov et al. (2020; Djolonga et al. 2020)" and Sentence-BERT nested
+# one citation inside another.
+# The braced form pandoc writes for a key it cannot write bare, in text.
+_BRACED_BARE_CITE_RE = re.compile(r'(?<![\[\w@\\.])@\{([^{}\s]+)\}')
+_CITET_LIST_RE = re.compile(
+    r'(?<![\[\w@\\.])@([A-Za-z][A-Za-z0-9_:.\-]{1,120}[A-Za-z0-9])'
+    r'[ ]\[((?:@[^\]\s;]+;[ ]*)*@[^\]\s;]+)\]')
 
 
 def _inside_parens(text, pos):
@@ -650,31 +1084,49 @@ def _clean_bib_label(raw):
     if m:
         authors, year = m.group(1).strip().rstrip(','), m.group(2).strip()
         label = f'{authors} {year}'.strip()
+    # `alpha` marks a fourth author with a raised plus: `VLL$^+$10`. The
+    # label prints wherever it is cited and on the list, and its dollars
+    # reached VAE's page as TeX.
+    label = re.sub(r'\$\^\{?\+\}?\$', '+', label)
+    label = label.replace('$', '')
     label = re.sub(r'\\[a-zA-Z]+\s*', '', label)
     label = re.sub(r'[{}]', '', label)
     return re.sub(r'\s+', ' ', label).strip()
 
 
-def build_citation_map(root):
-    """Map bibtex key -> human citation label, harvested from a .bbl."""
+def build_citation_map(root, main_tex=None):
+    """Map bibtex key -> human citation label, from the `.bbl` that was
+    inlined (`pick_bbl`), not every `.bbl` in the tree."""
     mapping = {}
-    for dirpath, _dirs, files in os.walk(root):
-        for fn in files:
-            if not fn.lower().endswith('.bbl'):
-                continue
-            try:
-                with open(os.path.join(dirpath, fn), encoding='utf-8', errors='replace') as f:
-                    text = f.read()
-            except OSError:
-                continue
-            for m in _BIBITEM_RE.finditer(text):
-                label, key, bare_key = m.group(1), m.group(2), m.group(3)
-                if bare_key:
-                    continue  # no label to show; leave those alone
-                cleaned = _clean_bib_label(label)
-                if key and cleaned:
-                    mapping[key] = cleaned
+    bbl = pick_bbl(root, main_tex)
+    if not bbl:
+        return mapping
+    try:
+        with open(bbl, encoding='utf-8', errors='replace') as f:
+            text = f.read()
+    except OSError:
+        return mapping
+    for m in _BIBITEM_RE.finditer(text):
+        label, key, bare_key = m.group(1), m.group(2), m.group(3)
+        if bare_key:
+            continue  # no label to show; leave those alone
+        cleaned = _clean_bib_label(label)
+        if key and cleaned:
+            mapping[key] = cleaned
     return mapping
+
+
+def cite_group(labels):
+    """One citation group as the paper prints it.
+
+    Author-year labels go in parentheses, `(Kingma et al. 2014; ...)`. An
+    alphabetic label, `BJP12`, goes in square brackets, `[BJP12, DHS10]`,
+    as the `alpha` style prints it, and as the reference list now labels its
+    entries; in parentheses VAE's citations matched nothing in its list.
+    """
+    if labels and not any(re.search(r'\s', label) for label in labels):
+        return '[' + ', '.join(labels) + ']'
+    return '(' + '; '.join(labels) + ')'
 
 
 def resolve_citation_keys(text, citation_map):
@@ -688,9 +1140,35 @@ def resolve_citation_keys(text, citation_map):
         return text
 
     resolved = [0]
+    resolved_bare = [0]
+
+    def in_text(label, enclosed):
+        # Author-in-text form: the name carries the sentence, the year is
+        # parenthesised -- `Adepu et al. (2024)`, not `(Adepu et al. 2024)`.
+        # But inside a parenthesis the sentence is not carrying anything, and
+        # `(예: Dettmers & Zettlemoyer (2023))` nests brackets for no reason,
+        # so there the plain label is what a copy editor would leave.
+        if enclosed:
+            return label
+        year = re.match(r'^(.*?)[\s,]+((?:19|20)\d{2}[a-z]?)$', label)
+        return f'{year.group(1)} ({year.group(2)})' if year else label
+
+    def handle_list(m):
+        keys = [m.group(1)] + [k.strip().lstrip('@')
+                               for k in m.group(2).split(';')]
+        labels = [citation_map.get(k) for k in keys]
+        if not all(labels):
+            return m.group(0)
+        resolved_bare[0] += 1
+        enclosed = _inside_parens(text, m.start())
+        return '; '.join(in_text(label, enclosed) for label in labels)
+
+    text = _CITET_LIST_RE.sub(handle_list, text)
 
     def handle(m):
-        keys = [k.strip().lstrip('@') for k in m.group(1).split(';')]
+        # pandoc braces a key it cannot write bare: planck's ADS keys,
+        # `[@{2014ApJ...794..171T}]`, printed as they stood.
+        keys = [k.strip().lstrip('@').strip('{}') for k in m.group(1).split(';')]
         labels = []
         for key in keys:
             label = citation_map.get(key)
@@ -698,7 +1176,7 @@ def resolve_citation_keys(text, citation_map):
                 return m.group(0)  # unknown key: leave the whole group as-is
             labels.append(label)
         resolved[0] += 1
-        return '(' + '; '.join(labels) + ')'
+        return cite_group(labels)
 
     out = _CITE_TOKEN_RE.sub(handle, text)
 
@@ -713,30 +1191,16 @@ def resolve_citation_keys(text, citation_map):
         if not label:
             return m.group(0)
         resolved_bare[0] += 1
-        # Author-in-text form: the name carries the sentence, the year is
-        # parenthesised -- `Adepu et al. (2024)`, not `(Adepu et al. 2024)`.
-        # But inside a parenthesis the sentence is not carrying anything, and
-        # `(예: Dettmers & Zettlemoyer (2023))` nests brackets for no reason,
-        # so there the plain label is what a copy editor would leave.
-        if _inside_parens(out_text[0], m.start()):
-            return label
-        year = re.match(r'^(.*?)[\s,]+((?:19|20)\d{2}[a-z]?)$', label)
-        return f'{year.group(1)} ({year.group(2)})' if year else label
+        return in_text(label, _inside_parens(out_text[0], m.start()))
 
-    resolved_bare = [0]
     out_text = [out]
     out = _BARE_CITE_RE.sub(handle_bare, out)
-
-    # `\citep{A, B}` can reach us split into an in-text `@A` and a bracketed
-    # `[@B]`, which resolves to two parentheses back to back:
-    # `Adepu et al. (2024) (Ashkboos et al. 2024b)`. They are one citation.
-    out, merged = _ADJACENT_CITE_RE.subn(
-        lambda m: '(%s %s; %s)' % (m.group(1), m.group(2), m.group(3)), out)
+    out_text = [out]
+    out = _BRACED_BARE_CITE_RE.sub(handle_bare, out)
 
     if resolved[0] or resolved_bare[0]:
         print(f"Resolved {resolved[0]} citation group(s) and "
-              f"{resolved_bare[0]} in-text citation(s) from .bbl labels"
-              + (f"; merged {merged} adjacent pair(s)" if merged else ""))
+              f"{resolved_bare[0]} in-text citation(s) from .bbl labels")
     return out
 
 
@@ -896,6 +1360,57 @@ def repair_bib_braces(path):
     return repaired
 
 
+# `howpublished = {\url{...}}` and nothing else in the field.
+_HOWPUBLISHED_URL_RE = re.compile(
+    r'(?im)^([ \t]*)howpublished[ \t]*=[ \t]*([{"])[ \t]*\\url[ \t]*'
+    r'\{([^{}\s]+)\}[ \t]*[}"]')
+_BIB_URL_FIELD_RE = re.compile(r'(?im)^[ \t]*url[ \t]*=')
+
+
+def howpublished_urls(path):
+    r"""`howpublished = {\url{X}}` becomes `url = {X}`. Returns the count.
+
+    A web page's address is written that way because BibTeX's standard
+    styles have no `url` field. pandoc reads `howpublished` as the
+    publisher, so the address printed in the publisher's place and took its
+    capital: 2609.11801's OpenAI entry read "Https://openai.com/...". As
+    `url` it is an address, printed as one and linked.
+
+    An entry that already has a `url` keeps it and loses the copy, which
+    would otherwise print twice. Nothing else in the file changes.
+    """
+    try:
+        with open(path, encoding='utf-8', errors='replace') as fh:
+            text = fh.read()
+    except (IOError, OSError):
+        return 0
+    starts = [m.start() for m in _BIB_ENTRY_RE.finditer(text)] + [len(text)]
+    pieces, count = [text[:starts[0]]], 0
+    for start, stop in zip(starts, starts[1:]):
+        entry = text[start:stop]
+        m = _HOWPUBLISHED_URL_RE.search(entry)
+        if m:
+            if _BIB_URL_FIELD_RE.search(entry):
+                tail = re.sub(r'^[ \t]*,?[ \t]*\n?', '', entry[m.end():],
+                              count=1)
+                entry = entry[:m.start()] + tail
+            else:
+                # Same opening delimiter, and the field's own closing one.
+                entry = (entry[:m.start()] + '%surl = %s%s'
+                         % (m.group(1), m.group(2), m.group(3))
+                         + entry[m.end() - 1:])
+            count += 1
+        pieces.append(entry)
+    if not count:
+        return 0
+    try:
+        with open(path, 'w', encoding='utf-8', newline='') as fh:
+            fh.write(''.join(pieces))
+    except (IOError, OSError):
+        return 0
+    return count
+
+
 # Presentation-only markup that pandoc does not consume and that therefore
 # reaches the markdown as literal text. \cellcolor is the one that does real
 # damage: pandoc writes wide tables as *simple tables*, whose columns are
@@ -928,6 +1443,18 @@ _TEX_NOISE = (
     (re.compile(r'(?m)^[ \t]*\\(?:begin|end)'
                 r'\{(?:subappendices|appendices|appendix)\}'
                 r'[ \t]*$\n?'), ''),
+    # Alignment, no content. With `+raw_tex` pandoc 3.10.2 reads `center` but
+    # keeps `flushleft` and `flushright` raw, and the HTML writer drops them
+    # whole: higgs_atlas's author list -- 3,000 names and their institutes --
+    # vanished from the book and the build stopped on it.
+    # elsarticle's `frontmatter` the same way: it holds higgs_atlas's title,
+    # author and abstract, the title page still showed the title (it comes
+    # from the metadata), and the abstract was gone without a word.
+    (re.compile(r'\\(?:begin|end)\{(?:flushleft|flushright|frontmatter)\}'), ''),
+    # cleveref's number-only form. pandoc has no reader for it, and DDPM's
+    # "the variational bound \labelcref{eq:vb}" printed `cref{eq:vb}` in
+    # code type. As `\cref` it resolves like every other reference.
+    (re.compile(r'\\labelcref(?=\s*\{)'), r'\\cref'),
     # `\rowcolor` is deliberately NOT in here. The damage described above is
     # `\cellcolor`'s: it sits inside a row, between two `&`, where it overruns
     # a simple table's ruler. `\rowcolor` sits in front of the first cell, and
@@ -953,6 +1480,26 @@ _TEX_NOISE = (
     (re.compile(r'\\(?:hfill|vfill|hrulefill|dotfill)(?![a-zA-Z])'), ''),
     # \hbox{4-bit} exists to stop a line break; the words are the content.
     (re.compile(r'\\(?:hbox|mbox)\s*\{([^{}]*)\}'), r'\1'),
+    # `\citet{a, b}` is natbib's "A (2020); B (2020)", one author-in-text
+    # citation per key. pandoc writes it `@a [@b]`, which citeproc reads as
+    # one citation with the second as a note: ViT printed "Kolesnikov et al.
+    # (2020; Djolonga et al. 2020)". Spelled out per key, both the citeproc
+    # and the `.bbl` path print it as the paper does. Only without notes.
+    (re.compile(r'\\(citet|citeauthor|Citet)\s*\{([^{}]*,[^{}]*)\}'),
+     lambda m: '; '.join('\\%s{%s}' % (m.group(1), key.strip())
+                         for key in m.group(2).split(',') if key.strip())),
+    # textcomp's `\texttildelow` is not a command pandoc knows. It kept it as
+    # raw LaTeX together with the NUMBER after it, and the HTML writer drops
+    # raw LaTeX: Sentence-BERT's "(~65 hours)" printed as "( hours)", the
+    # figure its whole argument rests on. `\textasciitilde{}` it reads.
+    (re.compile(r'\\texttildelow(?![A-Za-z])\s*(?:\{\})?'), r'\\textasciitilde{}'),
+    # scrextend's `addmargin` indents a block, which is what `quote` is, and
+    # `quote` pandoc reads. Kept, PaLM's worked examples -- the input, the
+    # scoring, the model's answer -- reached the HTML as raw LaTeX and were
+    # dropped, and the build refused the book.
+    (re.compile(r'\\begin\{addmargin\*?\}\s*(?:\[[^\]]*\])?\s*\{[^{}]*\}'),
+     r'\\begin{quote}'),
+    (re.compile(r'\\end\{addmargin\*?\}'), r'\\end{quote}'),
 )
 
 _TABLE_NOTE_RE = re.compile(r'\\tnote\s*\{([^{}]*)\}')
@@ -1024,19 +1571,6 @@ def _unwrap_boxed_once(tex):
 _RESIZEBOX_RE = re.compile(r'\\(?:resize|scale)box\s*\*?\s*\{')
 
 
-def _balanced_brace(text, open_at):
-    """Index just past the `{...}` group starting at open_at, or -1."""
-    depth = 0
-    for i in range(open_at, len(text)):
-        if text[i] == '{':
-            depth += 1
-        elif text[i] == '}':
-            depth -= 1
-            if depth == 0:
-                return i + 1
-    return -1
-
-
 def unwrap_resizebox(tex):
     """`\\resizebox{w}{h}{BODY}` -> `BODY`. Returns (text, count).
 
@@ -1075,7 +1609,39 @@ def unwrap_resizebox(tex):
     return tex.replace('\\KEEPBOX', '\\resizebox'), count
 
 
-_SUBFLOAT_CMD_RE = re.compile(r'\\subfloat\b[ \t]*')
+_RAISEBOX_RE = re.compile(
+    r'\\raisebox\s*\{[^{}]*\}\s*(?:\[[^\]]*\]\s*){0,2}(?=\{)')
+
+
+def unwrap_raised_graphics(tex):
+    r"""`\raisebox{-0.15in}{\includegraphics{x}}` -> the graphic. (text, count).
+
+    The shift only lines a panel up with its neighbours. pandoc keeps the
+    wrapper as raw LaTeX, so the graphic inside is never resolved to an image
+    and the panel is gone: ViT's figure 7 printed one of its three panels.
+    Only a box holding a graphic is unwrapped; one round a table's coloured
+    dot or a symbol is left to whatever handles that.
+    """
+    out, cursor, count = [], 0, 0
+    for m in _RAISEBOX_RE.finditer(tex):
+        if m.start() < cursor:
+            continue
+        close = _balanced_brace(tex, m.end())
+        body = tex[m.end() + 1:close - 1] if close > 0 else ''
+        if '\\includegraphics' not in body:
+            continue
+        out.append(tex[cursor:m.start()])
+        out.append(body)
+        cursor = close
+        count += 1
+    out.append(tex[cursor:])
+    return ''.join(out), count
+
+
+# The old subfigure package's command is the same shape, `\subfigure[]{...}`:
+# higgs_atlas's Figure 5 lost both plots to it. Not `\begin{subfigure}`, the
+# subcaption environment, which pandoc reads.
+_SUBFLOAT_CMD_RE = re.compile(r'\\(subfloat|subfigure)\b(?=[ \t]*[\[{])[ \t]*')
 
 
 def _in_comment(tex, pos):
@@ -1089,6 +1655,42 @@ def _in_comment(tex, pos):
             return True
         i += 1
     return False
+
+
+_SUBFIGURE_ENV_RE = re.compile(
+    r'\\begin\{subfigure\}.*?\\end\{subfigure\}', re.DOTALL)
+_SUBCAPTION_CMD_RE = re.compile(r'\\(?:sub)?caption\s*(?:\[[^\]]*\])?\s*(?=\{)')
+
+
+def bold_subfigure_captions(tex):
+    r"""A subfigure's `\caption{X}` becomes a bold paragraph of its own.
+
+    pandoc writes a subfigure caption as a plain paragraph under its panel,
+    and `format_figure_blocks` knows a panel's caption by its bold. Plain, it
+    was taken for the figure's caption: VAE's figure 4 printed "Learned MNIST
+    manifold" -- panel (b)'s label -- as the figure's caption, and the real
+    caption below it as a paragraph of body text. Returns (tex, n).
+    """
+    count = 0
+
+    def in_subfigure(m):
+        nonlocal count
+        block = m.group(0)
+        out, cursor = [], 0
+        for c in _SUBCAPTION_CMD_RE.finditer(block):
+            if c.start() < cursor:
+                continue
+            close = _balanced_brace(block, c.end())
+            if close < 0:
+                continue
+            out.append(block[cursor:c.start()])
+            out.append('\n\\par\\textbf{%s}\n' % block[c.end() + 1:close - 1].strip())
+            cursor = close
+            count += 1
+        out.append(block[cursor:])
+        return ''.join(out)
+
+    return _SUBFIGURE_ENV_RE.sub(in_subfigure, tex), count
 
 
 def unwrap_subfloat(tex):
@@ -1111,11 +1713,12 @@ def unwrap_subfloat(tex):
         m = _SUBFLOAT_CMD_RE.search(tex)
         if not m:
             break
+        keep = '\\KEEP' + m.group(1).upper()
         if _in_comment(tex, m.start()):
             # Unwrapping lifts the body onto its own line, out from behind the
             # `%` that was hiding it. SINQ has a commented-out panel that came
             # back as a figure the paper does not print.
-            tex = tex[:m.start()] + '\\KEEPSUBFLOAT' + tex[m.end():]
+            tex = tex[:m.start()] + keep + tex[m.end():]
             continue
         pos = m.end()
         # subfig takes \subfloat[list entry][caption]{body}: up to two.
@@ -1130,11 +1733,12 @@ def unwrap_subfloat(tex):
         if end < 0:
             # Unexpected shape: leave it alone rather than guess, and rename it
             # so the scan can move past it.
-            tex = tex[:m.start()] + '\\KEEPSUBFLOAT' + tex[m.end():]
+            tex = tex[:m.start()] + keep + tex[m.end():]
             continue
         tex = tex[:m.start()] + '\n\n' + tex[pos + 1:end - 1] + '\n\n' + tex[end:]
         count += 1
-    return tex.replace('\\KEEPSUBFLOAT', '\\subfloat'), count
+    return (tex.replace('\\KEEPSUBFLOAT', '\\subfloat')
+            .replace('\\KEEPSUBFIGURE', '\\subfigure')), count
 
 
 _GRAPHIC_OPT_RE = re.compile(
@@ -1335,24 +1939,7 @@ def _brace_end(text, open_at):
     return -1
 
 
-def _starts_in_comment(text, pos):
-    r"""Is `pos` after an unescaped `%` on its own line?
-
-    planck writes `%\institute{L2 \and Earth}` and U-Net `%\authorrunning{*}`.
-    Rewriting those changes nothing a reader sees — but the brace scan does not
-    stop at end of line, so a commented-out `\address{` whose `}` never comes
-    would run into live text below and take it. Six such matches exist across
-    the corpus, so this is measured, not hypothetical.
-    """
-    i = text.rfind('\n', 0, pos) + 1
-    while i < pos:
-        if text[i] == '\\':
-            i += 2
-            continue
-        if text[i] == '%':
-            return True
-        i += 1
-    return False
+_AND_RE = re.compile(r'\s*\\and(?![A-Za-z])\s*')
 
 
 def _rewrite_braced_command(tex, name, keep_body):
@@ -1367,7 +1954,11 @@ def _rewrite_braced_command(tex, name, keep_body):
         m = head.search(tex, at)
         if not m:
             return tex, count
-        if _starts_in_comment(tex, m.start()):
+        # planck writes `%\institute{L2 \and Earth}` and U-Net
+        # `%\authorrunning{*}`. The brace scan does not stop at the end of a
+        # line, so a commented-out `\address{` whose `}` never comes would
+        # run into live text below and take it. The corpus has six.
+        if _in_comment(tex, m.start()):
             at = m.end()
             continue
         if m.end() >= len(tex) or tex[m.end()] != '{':
@@ -1380,6 +1971,11 @@ def _rewrite_braced_command(tex, name, keep_body):
             at = m.end()
             continue
         body = tex[m.end() + 1:close - 1] if keep_body else ''
+        # `\and` separates the entries of an author block, and pandoc reads
+        # it nowhere else: Planck's `\institute{A \and B ...}`, unwrapped,
+        # stopped the whole conversion at "unexpected \and". Out of the
+        # block, each entry is its own paragraph.
+        body = _AND_RE.sub('\n\n', body)
         tex = tex[:m.start()] + body + tex[close:]
         at = m.start() + len(body)
         count += 1
@@ -1394,7 +1990,7 @@ def _rewrite_two_arg(tex, name, keep):
         m = head.search(tex, at)
         if not m:
             return tex, count
-        if _starts_in_comment(tex, m.start()):
+        if _in_comment(tex, m.start()):
             at = m.end()
             continue
         args, pos = [], m.end()
@@ -1461,7 +2057,6 @@ def unwrap_front_matter(tex):
 # the stop anyway.
 _TABBING_BLOCK_RE = re.compile(r'\\begin\{tabbing\}.*?\\end\{tabbing\}',
                                re.DOTALL)
-_TAB_CMDS = ('>', '=', '<', "'", '`')
 _TAB_REDEF_RE = re.compile(
     r'\\(?:re)?newcommand\s*\{?\s*\\([>=<\'`])\s*\}?\s*\{')
 _TAB_ALIAS_RE = re.compile(
@@ -1764,8 +2359,11 @@ def strip_title_block(tex):
 _TABULAR_ENV_RE = re.compile(
     r'\\begin\{(tabular\*?|tabularx|longtable|array)\}(.*?)\\end\{\1\}',
     re.DOTALL)
+# The trim may carry widths: PaLM's `\cmidrule(l{3pt}r{3pt}){2-3}` matched
+# nothing and printed "(l 3pt r 3pt ) 2-3" into a header cell.
 _CMIDRULE_RE = re.compile(
-    r'\\cmidrule\s*(?:\[[^\]]*\])?\s*(?:\([lr]{1,2}\))?\s*\{[^{}]*\}'
+    r'\\cmidrule\s*(?:\[[^\]]*\])?\s*(?:\((?:[^(){}]|\{[^{}]*\})*\))?'
+    r'\s*\{[^{}]*\}'
     r'|\\cline\s*\{[^{}]*\}')
 _HEADER_RULE_RE = re.compile(r'\\(?:midrule|hline)\b')
 
@@ -1806,8 +2404,598 @@ def normalize_table_rules(tex):
     return _TABULAR_ENV_RE.sub(fix, tex), count[0]
 
 
+_FIGURE_ENV_RE = re.compile(
+    r'\\begin\{(figure\*?)\}(?:\[[^\]]*\])?(.*?)\\end\{\1\}', re.DOTALL)
+_ALGORITHM_FLOAT_RE = re.compile(
+    r'\\begin\{(algorithm\*?)\}.*?\\end\{\1\}', re.DOTALL)
+# What a figure may hold besides its algorithms and still be only a holder.
+_HOLDER_NOISE_RE = re.compile(
+    r'\\(?:begin|end)\{minipage\}(?:\[[^\]]*\])?(?:\{[^{}]*\})?'
+    r'|\\(?:hfill|centering|small|footnotesize|vspace\*?\{[^{}]*\}|hspace\*?\{[^{}]*\})'
+    r'|\\algrenewcommand\{[^{}]*\}\{[^{}]*\}|%[^\n]*|\s')
+
+
+def unwrap_algorithm_figures(tex):
+    r"""A figure that only holds algorithm floats, side by side, becomes them.
+
+    2609.11801 sets its two algorithms in two minipages inside one `figure`.
+    pandoc gives that figure the LAST caption and label it finds inside it, so
+    the book printed the second algorithm's caption, "Inference", once more as
+    a stray line under both, and `alg:b` named the figure as well as the
+    algorithm. The algorithms are floats of their own; the figure added only
+    the side-by-side layout, which a book page in one column does not keep.
+    Returns (tex, n).
+    """
+    count = 0
+
+    def repl(m):
+        nonlocal count
+        body = m.group(2)
+        algorithms = [a.group(0) for a in _ALGORITHM_FLOAT_RE.finditer(body)]
+        if not algorithms:
+            return m.group(0)
+        rest = _ALGORITHM_FLOAT_RE.sub('', body)
+        if _HOLDER_NOISE_RE.sub('', rest):
+            return m.group(0)          # a caption, an image, text: a real figure
+        count += 1
+        return '\n\n'.join(algorithms)
+
+    return _FIGURE_ENV_RE.sub(repl, tex), count
+
+
+# Numbering a row by hand: step the equation counter and tag the row with it.
+# LaTeX prints exactly what an unstarred environment would.
+_MANUAL_TAG = (r'\\(?:addtocounter\s*\{equation\}\s*\{1\}|(?:ref)?stepcounter'
+               r'\s*\{equation\})\s*\\tag\s*\{\\theequation\}')
+_MANUAL_TAG_DEF_RE = re.compile(
+    r'\\(?:(?:re)?newcommand\*?\s*\{?\\([A-Za-z]+)\}?|def\s*\\([A-Za-z]+))'
+    r'\s*\{\s*' + _MANUAL_TAG + r'\s*\}')
+_STARRED_DISPLAY_RE = re.compile(
+    r'\\begin\{(align|gather|equation|multline|flalign|eqnarray)\*\}'
+    r'(.*?)\\end\{\1\*\}', re.DOTALL)
+
+
+# What llncs.cls defines itself, so a paper never declares it: name -> title.
+_LLNCS_THEOREMS = {
+    'theorem': 'Theorem', 'lemma': 'Lemma', 'corollary': 'Corollary',
+    'proposition': 'Proposition', 'definition': 'Definition',
+    'example': 'Example', 'exercise': 'Exercise', 'note': 'Note',
+    'problem': 'Problem', 'property': 'Property', 'question': 'Question',
+    'solution': 'Solution', 'remark': 'Remark', 'conjecture': 'Conjecture',
+    'claim': 'Claim', 'case': 'Case'}
+
+
+def declare_class_theorems(tex):
+    r"""Declare the theorem-likes llncs defines in the class. (tex, n).
+
+    pandoc reads a `\begin{lemma}` only when the document says
+    `\newtheorem{lemma}`, and an LNCS paper never does: the class has them.
+    AdamX's lemmas, theorem, remark and proposition reached the book as raw
+    LaTeX, which the HTML writer drops, and the build refused it. The
+    declarations follow the class options: each its own counter by default,
+    one shared counter under `envcountsame`, per section under
+    `envcountsect`. Its `credits` block, the acknowledgement, comes out of
+    its wrapper with `\ackname` spelled out.
+    """
+    cls = re.search(r'\\documentclass\s*(\[[^\]]*\])?\s*\{llncs\}', tex)
+    if not cls:
+        return tex, 0
+    options = cls.group(1) or ''
+    declared = set(re.findall(
+        r'\\(?:sp)?newtheorem\*?\s*\{([^{}]+)\}', tex))
+    used = [env for env in _LLNCS_THEOREMS
+            if env not in declared and re.search(
+                r'\\begin\{%s\}' % env, tex[cls.end():])]
+    lines = []
+    for env in used:
+        if 'envcountsame' in options and env != 'theorem':
+            lines.append('\\newtheorem{%s}[theorem]{%s}' % (env, _LLNCS_THEOREMS[env]))
+        elif 'envcountsect' in options:
+            lines.append('\\newtheorem{%s}{%s}[section]' % (env, _LLNCS_THEOREMS[env]))
+        else:
+            lines.append('\\newtheorem{%s}{%s}' % (env, _LLNCS_THEOREMS[env]))
+    if 'envcountsame' in options and lines and 'theorem' not in used \
+            and 'theorem' not in declared:
+        lines.insert(0, '\\newtheorem{theorem}{Theorem}')
+    tex = re.sub(r'\\(?:begin|end)\{credits\}', '', tex)
+    # Uses only. `\renewcommand{\ackname}{Thanks}` spelled out became
+    # `\renewcommand{Acknowledgements}{Thanks}`, which pandoc cannot read.
+    tex = re.sub(r'\\ackname\b',
+                 lambda m: m.group(0) if _DEFINES_RE.search(
+                     tex[max(0, m.start() - 40):m.start()])
+                 else 'Acknowledgements', tex)
+    if lines:
+        tex = tex[:cls.end()] + '\n' + '\n'.join(lines) + tex[cls.end():]
+    return tex, len(lines)
+
+
+def number_manually_tagged_rows(tex):
+    r"""A starred display numbered by hand becomes an ordinary numbered one.
+
+    VAE defines `\eqnr` as `\addtocounter{equation}{1}\tag{\theequation}` and
+    ends 22 `align*` rows with it. Every counter here reads a starred block as
+    unnumbered, so the book counted 2 equations where the paper prints 24,
+    and texmath, which cannot render `\addtocounter`, printed the 22 formulas
+    as raw TeX. The unstarred environment with `\nonumber` on the untagged
+    rows numbers exactly the same rows with the same numbers, in LaTeX every
+    reader here understands. Returns (tex, blocks rewritten).
+    """
+    names = {a or b for a, b in _MANUAL_TAG_DEF_RE.findall(tex)}
+    marker = _MANUAL_TAG
+    if names:
+        marker += r'|\\(?:%s)(?![A-Za-z])(?:\{\})?' % '|'.join(
+            re.escape(n) for n in sorted(names, key=len, reverse=True))
+    marker_re = re.compile(marker)
+    count = 0
+
+    def repl(m):
+        nonlocal count
+        env, body = m.group(1), m.group(2)
+        if not marker_re.search(body):
+            return m.group(0)
+        if env in ('equation', 'multline'):
+            new = marker_re.sub('', body)
+        else:
+            rows = []
+            for row in latex_rows.split_rows(body):
+                if marker_re.search(row):
+                    rows.append(marker_re.sub('', row))
+                else:
+                    # An empty last row too: unstarred, a trailing `\\`
+                    # would number a row that prints nothing.
+                    rows.append(row.rstrip() + ' \\nonumber'
+                                + row[len(row.rstrip()):])
+            new = '\\\\'.join(rows)
+        count += 1
+        return '\\begin{%s}%s\\end{%s}' % (env, new, env)
+
+    return _STARRED_DISPLAY_RE.sub(repl, tex), count
+
+
+_GRAPHIC_CALL_RE = re.compile(
+    r'\\includegraphics\s*(?:\[[^\]]*\])?\s*\{[^{}]*\}')
+# `tabular*` takes its width before the column spec.
+_LAYOUT_TABULAR_RE = re.compile(
+    r'\\begin\{(tabular\*?)\}\s*(?:\[[^\]]*\])?\s*'
+    r'(?:\{[^{}]*\}\s*(?=\{))?\{(?:[^{}]|\{[^{}]*\})*\}'
+    r'(.*?)\\end\{\1\}', re.DOTALL)
+# What a layout cell may hold besides its graphic.
+_LAYOUT_NOISE_RE = re.compile(
+    r'\\\\(?:\[[^\]]*\])?|&|\\(?:hfill|centering|quad|qquad'
+    r'|vspace\*?\{[^{}]*\}|hspace\*?\{[^{}]*\})|%[^\n]*|\s')
+
+
+def unwrap_graphics_tabulars(tex):
+    r"""A tabular inside a figure that only lays out graphics becomes them.
+
+    ViT centres its model diagram in a one-cell `tabular`. pandoc reads that
+    as a table: the figure became a table holding an image, its caption a
+    plain paragraph with no number, and the book counted one table more than
+    the paper has. Only a tabular whose cells hold nothing but graphics is
+    unwrapped; a grid with labels or numbers in it is a real table.
+    Returns (tex, n).
+    """
+    count = 0
+
+    def in_figure(m):
+        body = m.group(2)
+
+        def tabular(t):
+            nonlocal count
+            cells = t.group(2)
+            graphics = _GRAPHIC_CALL_RE.findall(cells)
+            if not graphics or _LAYOUT_NOISE_RE.sub(
+                    '', _GRAPHIC_CALL_RE.sub('', cells)):
+                return t.group(0)
+            count += 1
+            return '\n'.join(graphics)
+
+        new = _LAYOUT_TABULAR_RE.sub(tabular, body)
+        return m.group(0) if new == body else m.group(0).replace(body, new, 1)
+
+    return _FIGURE_ENV_RE.sub(in_figure, tex), count
+
+
+_MINIPAGE_RE = re.compile(
+    r'\\begin\{minipage\}(?:\[[^\]]*\])*\{[^{}]*\}(.*?)\\end\{minipage\}',
+    re.DOTALL)
+
+
+def split_captioned_minipages(tex):
+    r"""A figure of side-by-side minipages, each with its own caption, becomes
+    one figure per minipage. Returns (tex, n).
+
+    LaTeX numbers each caption; pandoc gives the float only its LAST one. ViT
+    sets figures 3 and 4 that way: the book printed one figure with both
+    images, figure 3's caption was gone, and the `\;` spacing between the
+    minipages reached the page. Side by side is a layout a one-column book
+    page does not keep, and two floats is what the paper numbers.
+    """
+    count = 0
+
+    def repl(m):
+        nonlocal count
+        env, body = m.group(1), m.group(2)
+        pages = list(_MINIPAGE_RE.finditer(body))
+        # `\captionof{figure}` is a figure caption like any other: gpt3's
+        # Figure H.2 is one, beside H.3's `\caption`, and refused here, H.2's
+        # caption was gone from the book. `\captionof{table}` is a table in
+        # a figure (DDPM) and is left to the table path.
+        if len(pages) < 2 or re.search(r'\\captionof\s*\{table\}', body):
+            return m.group(0)
+        if not all('\\caption' in p.group(1) for p in pages):
+            return m.group(0)
+        outside = _MINIPAGE_RE.sub('', body)
+        if '\\caption' in outside or '\\includegraphics' in outside:
+            return m.group(0)        # a float caption over panels: one figure
+        count += 1
+        return '\n\n'.join(
+            '\\begin{%s}\n%s\n\\end{%s}'
+            % (env, re.sub(r'\\captionof\s*\{figure\}', r'\\caption',
+                           p.group(1).strip()), env)
+            for p in pages)
+
+    return _FIGURE_ENV_RE.sub(repl, tex), count
+
+
+_GROUP_COLOR_RE = re.compile(
+    r'\{(\s*)\\color\s*(?:\[[^\]]*\])?\s*\{([^{}]*)\}')
+_VERBATIM_LIKE_RE = re.compile(
+    r'\\begin\{(algorithmic|algorithm2e|algorithm|verbatim|lstlisting|minted)'
+    r'\*?\}.*?\\end\{\1\*?\}', re.DOTALL)
+_TEX_MATH_SPAN_RE = re.compile(
+    r'(?<!\\)\$\$.*?(?<!\\)\$\$|(?<!\\)\$(?:[^$\\]|\\.)*?(?<!\\)\$'
+    r'|(?<!\\)\\\[.*?(?<!\\)\\\]|(?<!\\)\\\(.*?(?<!\\)\\\)'
+    r'|\\begin\{(equation|align|gather|multline|eqnarray|math|displaymath)'
+    r'\*?\}.*?\\end\{\1\*?\}', re.DOTALL)
+
+
+def scoped_color_declarations(tex):
+    r"""`{\color{gray} X}` -> `{\textcolor{gray}{X}}`. Returns (tex, n).
+
+    pandoc keeps a colour declaration raw, and inside monospace it is
+    printed: gpt3's prompts are `\tt{\color{gray}Poor English input: ...}`,
+    and the book showed `\color{gray}` in front of them sixteen times. Only a
+    declaration that opens a brace group is rewritten -- the group is its
+    scope. A bare one would colour to the end of an enclosing group this
+    cannot see from here, and rewriting it could carry the colour across an
+    environment's end.
+    """
+    # Not inside a formula: texmath reads `\color` there and refuses
+    # `\textcolor`.
+    # Paired on a copy with the comments blanked (offsets kept): a `$` in a
+    # comment would pair every formula after it the wrong way.
+    clean = paper_macros.strip_comments(tex)
+    maths = [(s.start(), s.end()) for s in _TEX_MATH_SPAN_RE.finditer(clean)]
+    # Nor in a listing: `algorithm_float` reads 2609.11867's
+    # `{\color{red}\STATE ...}` lines itself, and the rewritten form reached
+    # its book as `{\textcolor{red}{` text.
+    maths += [(s.start(), s.end()) for s in _VERBATIM_LIKE_RE.finditer(clean)]
+    count, pieces, cursor = 0, [], 0
+    for m in _GROUP_COLOR_RE.finditer(tex):
+        if m.start() < cursor or any(a <= m.start() < b for a, b in maths):
+            continue
+        close = _balanced_brace(tex, m.start())
+        if close < 0:
+            continue
+        body = tex[m.end():close - 1]
+        pieces.append(tex[cursor:m.start()])
+        pieces.append('{%s\\textcolor{%s}{%s}}' % (m.group(1), m.group(2), body))
+        cursor = close
+        count += 1
+    pieces.append(tex[cursor:])
+    return ''.join(pieces), count
+
+
+_BOX_RE = re.compile(
+    r'\\(?:fbox|framebox(?:\s*\[[^\]]*\]){0,2}'
+    r'|parbox(?:\s*\[[^\]]*\]){0,3}\s*\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\})\s*(?=\{)')
+
+
+def unwrap_boxes(tex):
+    r"""`\fbox{X}`, `\framebox{X}` and `\parbox{w}{X}` become X. (tex, n).
+
+    pandoc has no reader for these boxes and keeps them raw, and the HTML
+    writer drops raw LaTeX: gpt3 frames each of its generated news articles
+    (Figures 3.14 to 3.17) as `\fbox{\parbox{0.9\linewidth}{...}}`, and the
+    articles -- the subject of those figures -- were not in the book.
+    """
+    count = 0
+    while True:
+        m = _BOX_RE.search(tex)
+        if not m:
+            return tex, count
+        close = _balanced_brace(tex, m.end())
+        if close < 0:
+            return tex, count
+        tex = tex[:m.start()] + tex[m.end() + 1:close - 1] + tex[close:]
+        count += 1
+
+
+_CENTER_RE = re.compile(r'\\(begin|end)\s*\{center\}')
+
+
+def unwrap_centered_figures(tex):
+    r"""`\begin{center}` inside a figure becomes `\centering`. (tex, n).
+
+    pandoc reads a figure whose image sits in a `center` as a figure holding
+    a div, which markdown cannot write; with raw HTML off it comes out as a
+    bare image and a caption paragraph, so no figure is formed. planck
+    centres 18 of its 46 figures that way and the book numbered none of them.
+    """
+    count = 0
+
+    def repl(m):
+        nonlocal count
+        body = m.group(2)
+        if not _CENTER_RE.search(body):
+            return m.group(0)
+        count += 1
+        body = _CENTER_RE.sub(
+            lambda c: '\\centering' if c.group(1) == 'begin' else '', body)
+        return m.group(0).replace(m.group(2), body, 1)
+
+    return _FIGURE_ENV_RE.sub(repl, tex), count
+
+
+_STACKED_CAPTION_RE = re.compile(r'\\caption\s*(?:\[[^\]]*\])?\s*\{')
+_STACK_NESTING_RE = re.compile(
+    r'\\begin\{(?:minipage|subfigure|subtable|tabular)|\\subfloat|\\subfigure'
+    r'|\\captionof')
+
+
+def split_stacked_captions(tex):
+    r"""A figure that stacks image, caption, image, caption becomes one
+    figure per caption. Returns (tex, n).
+
+    PaLM sets Figures 13 and 14 that way in one `figure*`, divided by a
+    `\bigskip`. pandoc keeps one caption per float, so the book printed both
+    images as panels (a) and (b) of Figure 13 and Figure 14 was gone.
+    """
+    count = 0
+
+    def repl(m):
+        nonlocal count
+        env, body = m.group(1), m.group(2)
+        caps = list(_STACKED_CAPTION_RE.finditer(body))
+        if len(caps) < 2 or _STACK_NESTING_RE.search(body):
+            return m.group(0)
+        pieces, start = [], 0
+        for index, cap in enumerate(caps):
+            # Each piece shows its own content above its own caption.
+            if '\\includegraphics' not in body[start:cap.start()]:
+                return m.group(0)
+            end = _balanced_brace(body, cap.end() - 1)
+            if end < 0:
+                return m.group(0)
+            # The label, a `\vspace`, the `\bigskip` between: all of it up to
+            # the next image stays with this caption.
+            if index + 1 < len(caps):
+                end = body.find('\\includegraphics', end, caps[index + 1].start())
+                if end < 0:
+                    return m.group(0)
+            else:
+                if '\\includegraphics' in body[end:]:
+                    return m.group(0)
+                end = len(body)
+            piece = body[start:end]
+            # A piece has to stand as LaTeX on its own: a `center` around
+            # both images cannot be cut in two.
+            if len(re.findall(r'\\begin\s*\{', piece)) \
+                    != len(re.findall(r'\\end\s*\{', piece)):
+                return m.group(0)
+            pieces.append(piece.strip())
+            start = end
+        count += 1
+        return '\n\n'.join('\\begin{%s}\n%s\n\\end{%s}' % (env, p, env)
+                           for p in pieces)
+
+    return _FIGURE_ENV_RE.sub(repl, tex), count
+
+
+_ENUM_LABEL_RE =re.compile(r'\\begin\{enumerate\}\s*\[')
+_ENUM_COUNTERS = {
+    'arabic': lambda n: str(n),
+    'alph': lambda n: 'abcdefghijklmnopqrstuvwxyz'[n - 1],
+    'Alph': lambda n: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'[n - 1],
+    'roman': lambda n: ['i', 'ii', 'iii', 'iv', 'v', 'vi', 'vii', 'viii',
+                        'ix', 'x', 'xi', 'xii'][n - 1],
+    'Roman': lambda n: ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII',
+                        'IX', 'X', 'XI', 'XII'][n - 1],
+}
+
+
+def _label_option(options):
+    """The value of `label=` in an enumitem option list, braces balanced."""
+    m = re.search(r'(?:^|,)\s*label\s*=\s*', options)
+    if not m:
+        return None
+    i, depth, out = m.end(), 0, []
+    while i < len(options):
+        c = options[i]
+        if c == '{':
+            depth += 1
+        elif c == '}':
+            depth -= 1
+        elif c == ',' and depth == 0:
+            break
+        out.append(c)
+        i += 1
+    return ''.join(out).strip()
+
+
+def relabel_enumerate(tex):
+    r"""A numbered list with its own label prints that label.
+
+    pandoc ignores enumitem's `label=`: `\begin{enumerate}[label={\bf
+    Q\arabic*}.]` became a plain 1., 2., 3. list, so 2609.11801's three
+    research questions lost the "Q1", "Q2", "Q3" its later section titles
+    refer back to, and `label=(\alph*)` prints 1., 2. as well. Each item
+    becomes a paragraph opening with the label the paper prints, set the way
+    the paper sets it. A plain `\arabic*.` is left to pandoc. Returns (tex, n).
+    """
+    count = 0
+    out, pos = [], 0
+    for m in _ENUM_LABEL_RE.finditer(tex):
+        if m.start() < pos:
+            continue
+        close = tex.find(']', m.end())
+        # The option list may hold braces with `]` inside; find the real end.
+        depth, i = 0, m.end()
+        while i < len(tex):
+            if tex[i] == '{':
+                depth += 1
+            elif tex[i] == '}':
+                depth -= 1
+            elif tex[i] == ']' and depth == 0:
+                close = i
+                break
+            i += 1
+        label = _label_option(tex[m.end():close])
+        end = tex.find('\\end{enumerate}', close)
+        if not label or end == -1:
+            continue
+        body = tex[close + 1:end]
+        if '\\begin{enumerate}' in body or '\\begin{itemize}' in body:
+            continue
+        counter = re.search(r'\\(arabic|alph|Alph|roman|Roman)\*', label)
+        if not counter:
+            continue
+        if re.sub(r'\s', '', label) in ('\\arabic*.', '{\\arabic*.}'):
+            continue                      # 1., 2., 3. is what pandoc prints
+        items = re.split(r'\\item\b\s*', body)
+        if len(items) < 2 or len(items) > 13:
+            continue
+        paragraphs = []
+        for n, item in enumerate(items[1:], 1):
+            text = re.sub(r'\\vspace\*?\{[^{}]*\}', '', item).strip()
+            # The label as the paper wrote it, number put in: `{\bf Q1}.`
+            # keeps exactly the bold the original prints.
+            mark = re.sub(r'\\(arabic|alph|Alph|roman|Roman)\*',
+                          lambda c: _ENUM_COUNTERS[c.group(1)](n), label)
+            # No `\noindent` in front: pandoc took the `{\bf Q1}` after it as
+            # the command's argument and dropped both.
+            paragraphs.append('%s %s' % (mark, text))
+        out.append(tex[pos:m.start()])
+        out.append('\n\n' + '\n\n'.join(paragraphs) + '\n\n')
+        pos = end + len('\\end{enumerate}')
+        count += 1
+    out.append(tex[pos:])
+    return ''.join(out), count
+
+
+_FOOTNOTE_PIECE_RE = re.compile(r'\\footnote(mark|text)\b\s*(?:\[[^\]]*\])?')
+
+
+def keep_unmarked_footnotetext(tex):
+    r"""A `\footnotetext` with no `\footnotemark` waiting for it stays as text.
+
+    pandoc pairs each `\footnotetext` with the `\footnotemark` before it and
+    drops one that has none. Papers write unmarked notes exactly that way:
+    2609.11801 puts its "Work done while a visiting researcher" and "Equal
+    advising" note under the title with `\renewcommand{\thefootnote}{}`, and
+    BERT adds "See (10) in gluebenchmark.com/faq" after a table. Both books
+    lost the note. It becomes a paragraph where it stood, which is what a
+    reader of the original sees at the foot of that page. Returns (tex, n).
+    """
+    out, pending, count, i = [], 0, 0, 0
+    for m in _FOOTNOTE_PIECE_RE.finditer(tex):
+        if m.start() < i or _in_latex_comment(tex, m.start()):
+            continue
+        if m.group(1) == 'mark':
+            pending += 1
+            continue
+        if pending:
+            pending -= 1
+            continue
+        brace = m.end()
+        if brace >= len(tex) or tex[brace] != '{':
+            continue
+        body = _balanced_arg(tex, brace)
+        if body is None:
+            continue
+        end = brace + len(body) + 2
+        # Note marks set in text, which pandoc keeps as raw LaTeX and the
+        # HTML then drops: "†Equal advising" printed as "Equal advising".
+        body = re.sub(r'\\q?quad\b\s*', ' ', body)
+        body = re.sub(r'\\ddag\b\s*', '‡', body)
+        body = re.sub(r'\\dag\b\s*', '†', body)
+        out.append(tex[i:m.start()])
+        out.append('\n\n%s\n\n' % body.strip())
+        i = end
+        count += 1
+    out.append(tex[i:])
+    return ''.join(out), count
+
+
+# `\providecommand{\arxivlink[1]}{...}`: the argument count inside the name's
+# braces. LaTeX strips the braces and reads it as usual; pandoc stops the whole
+# conversion at "unexpected [". planck's bibliography preamble writes it so.
+_COUNT_IN_NAME_RE = re.compile(
+    r'(\\(?:re)?newcommand|\\providecommand)(\*?)\s*\{\s*(\\[A-Za-z@]+)\s*'
+    r'(\[\d\])\s*\}')
+
+
+_URL_ARG_RE = re.compile(r'\\(?:href|url)\s*\{')
+
+
+def escape_url_percents(tex):
+    r"""`\href{..planck%2dcollaboration}` -> `\href{..planck\%2dcollaboration}`.
+
+    hyperref reads a `%` in a URL as a character; pandoc reads it as a
+    comment, and the rest of the line -- the closing brace included --
+    went with it. planck's acknowledgement links its collaboration page that
+    way: the unclosed `\href` reached the markdown raw, swallowed every block
+    after it, and all 43 of the paper's footnotes lost their definitions.
+    Returns (tex, n).
+    """
+    count, pieces, cursor = 0, [], 0
+    for m in _URL_ARG_RE.finditer(tex):
+        if m.start() < cursor:
+            continue
+        # Judged on the line as already escaped: a URL's own `%` earlier on
+        # the line is not the start of a comment.
+        so_far = ''.join(pieces) + tex[cursor:m.start()]
+        if _in_latex_comment(so_far, len(so_far)):
+            continue
+        # Find the argument's end the way hyperref does: braces only, `%`
+        # being a character here.
+        depth, i = 0, m.end() - 1
+        while i < len(tex):
+            if tex[i] == '\\':
+                i += 2
+                continue
+            if tex[i] == '{':
+                depth += 1
+            elif tex[i] == '}':
+                depth -= 1
+                if depth == 0:
+                    break
+            elif tex[i] == '\n':
+                break
+            i += 1
+        if i >= len(tex) or tex[i] != '}':
+            continue
+        arg = tex[m.end():i]
+        fixed = re.sub(r'(?<!\\)%', r'\\%', arg)
+        if fixed != arg:
+            count += 1
+        pieces.append(tex[cursor:m.end()] + fixed)
+        cursor = i
+    pieces.append(tex[cursor:])
+    return ''.join(pieces), count
+
+
 def sanitize_tex(tex):
     """Drop markup that only styles the page, before pandoc reads it."""
+    tex, percents = escape_url_percents(tex)
+    if percents:
+        print(f"Escaped the % in {percents} URL(s); pandoc reads it as a "
+              f"comment and loses the link's closing brace")
+    tex, counts = _COUNT_IN_NAME_RE.subn(r'\1\2{\3}\4', tex)
+    if counts:
+        print(f"Moved the argument count out of {counts} \\newcommand name(s) "
+              f"written {{\\name[1]}}; pandoc stops at that form")
     total = 0
     for pattern, repl in _TEX_NOISE:
         tex, n = pattern.subn(repl, tex)
@@ -1816,10 +3004,62 @@ def sanitize_tex(tex):
     if boxes:
         print(f"Unwrapped {boxes} \\resizebox/\\scalebox wrapper(s) so pandoc can "
               f"read the enclosing float and keep its caption")
+    tex, raised = unwrap_raised_graphics(tex)
+    if raised:
+        print(f"Unwrapped {raised} \\raisebox wrapper(s) round a graphic so the "
+              f"panel is extracted")
+    tex, subcaps = bold_subfigure_captions(tex)
+    if subcaps:
+        print(f"Set {subcaps} subfigure caption(s) as their panel's bold label; "
+              f"plain, they read as the figure's own caption")
     tex, panels = unwrap_subfloat(tex)
     if panels:
         print(f"Unwrapped {panels} \\subfloat panel(s) so pandoc can see the "
               f"figures inside them")
+    tex, lists = relabel_enumerate(tex)
+    if lists:
+        print(f"Kept the printed labels of {lists} numbered list(s) whose "
+              f"label carries words (Q1, Q2, ...); pandoc numbers them 1, 2, ...")
+    tex, notes = keep_unmarked_footnotetext(tex)
+    if notes:
+        print(f"Kept {notes} \\footnotetext with no \\footnotemark as text; "
+              f"pandoc drops an unpaired one")
+    tex, holders = unwrap_algorithm_figures(tex)
+    if holders:
+        print(f"Unwrapped {holders} figure(s) that only held algorithms; "
+              f"pandoc would print their last caption a second time")
+    tex, split = split_captioned_minipages(tex)
+    if split:
+        print(f"Split {split} figure(s) of captioned minipages into one figure "
+              f"each; pandoc keeps only the last caption of a float")
+    tex, haligns = halign_tables.halign_tables(tex)
+    if haligns:
+        print(f"Rewrote {haligns} plain-TeX \\halign table(s) as tabulars; "
+              f"pandoc has no reader for \\halign")
+    tex, arrays = math_tabulars.tabulars_in_math_as_arrays(tex)
+    if arrays:
+        print(f"Rewrote {arrays} tabular(s) inside a formula as arrays; "
+              f"read as tables they were dropped from the formula")
+    tex, colours = scoped_color_declarations(tex)
+    if colours:
+        print(f"Rewrote {colours} group colour declaration(s) as \\textcolor; "
+              f"pandoc keeps the declaration raw")
+    tex, boxes = unwrap_boxes(tex)
+    if boxes:
+        print(f"Unwrapped {boxes} \\fbox/\\parbox box(es); pandoc keeps them "
+              f"raw and the page drops what they hold")
+    tex, centred = unwrap_centered_figures(tex)
+    if centred:
+        print(f"Unwrapped the center environment in {centred} figure(s); "
+              f"pandoc writes such a figure as a bare image and a paragraph")
+    tex, stacked = split_stacked_captions(tex)
+    if stacked:
+        print(f"Split {stacked} figure(s) stacking image and caption twice "
+              f"into one figure each; pandoc keeps only the last caption")
+    tex, layouts = unwrap_graphics_tabulars(tex)
+    if layouts:
+        print(f"Unwrapped {layouts} tabular(s) that only laid out a figure's "
+              f"graphics; pandoc would make the figure a table")
     tex, floats = normalize_float_envs(tex)
     if floats:
         print(f"Rewrote {floats} float environment(s) pandoc has no reader for "
@@ -1885,6 +3125,35 @@ _PROTECTED_TABLE_ENV = 'tbfloatprotected'
 _UNSTARRED_TABLE_RE = re.compile(r'\\(begin|end)\{table\}')
 
 
+_CITE_KEYS_RE = re.compile(
+    r'\\(?:no)?cite[a-zA-Z]*\*?\s*(?:\[[^\]]*\]\s*){0,2}\{([^{}]+)\}')
+
+
+def nocite_every_cited_key(tex):
+    r"""`\nocite` every key the document cites, so citeproc lists them all.
+
+    LaTeX lists every cited work. citeproc lists only the citations pandoc
+    read, and a table float passes through as raw LaTeX: Touvron et al.
+    (2020), cited only in ViT's Table 2 caption, was missing from its
+    reference list. Declaring the cited keys is exactly LaTeX's own rule,
+    so a key cited nowhere is still not listed.
+    """
+    keys = []
+    for m in _CITE_KEYS_RE.finditer(tex):
+        if _in_latex_comment(tex, m.start()):
+            continue                   # LaTeX does not list that one either
+        for key in m.group(1).split(','):
+            key = key.strip()
+            if key and key != '*' and key not in keys:
+                keys.append(key)
+    if not keys:
+        return tex
+    line = '\n\\nocite{%s}\n' % ','.join(keys)
+    # Before `\end{document}`: pandoc reads nothing after it.
+    end = tex.rfind('\\end{document}')
+    return tex[:end] + line + tex[end:] if end >= 0 else tex + line
+
+
 def protect_table_floats(tex):
     """Give `table` the same passthrough `table*` already gets. (tex, n)."""
     tex, n = _UNSTARRED_TABLE_RE.subn(
@@ -1906,7 +3175,454 @@ def restore_table_floats(md):
 _BIB_READ_ERROR_RE = re.compile(r"Error reading bibliography file '([^']+)'")
 
 
-def latex_to_markdown(flat_tex, tex_dir, root, bib_files=None):
+# Where the paper's `\bibliography{...}` stood. pandoc reads the command and
+# leaves nothing in its place, then appends the reference list after the last
+# block, so 2609.11801's references came after its appendix while the paper
+# prints them before it. A word pandoc keeps as an ordinary paragraph marks
+# the spot; the list is moved there in pandoc's tree and the word removed.
+_BIB_ANCHOR = 'TBREFERENCELISTANCHOR'
+_BIBLIOGRAPHY_CMD_RE = re.compile(r'\\bibliography\s*\{[^{}]*\}')
+
+
+_LONGTABLE_RE = re.compile(
+    r'\\begin\{longtable\*?\}\s*(?:\[[^\]]*\])?\s*\{')
+_LONGTABLE_END_RE = re.compile(r'\\end\{longtable\*?\}')
+_LT_MARK_RE = re.compile(r'\\(endfirsthead|endhead|endfoot|endlastfoot)(?![a-zA-Z])')
+_LT_CAPTION_RE = re.compile(r'\\caption\*?\s*(?:\[[^\]]*\])?\s*\{')
+
+
+_TOGGLE_RE = re.compile(
+    r'\\(newtoggle|toggletrue|togglefalse|settoggle|iftoggle|nottoggle)'
+    r'\s*\{\s*([^{}]+?)\s*\}')
+
+
+def resolve_toggles(tex):
+    r"""Evaluate etoolbox's `\iftoggle{x}{yes}{no}`. Returns (tex, n).
+
+    Nothing evaluated it, and pandoc keeps it as text: DDPM chooses every
+    figure file with `\includegraphics{\iftoggle{hqfigures}{hq/a.pdf}{a.jpg}}`,
+    so eight of its figures printed as "[Figure: \iftoggle..." with the image
+    gone. The toggles are read in document order, a commented line counting
+    for nothing, as TeX reads them; a toggle never declared is left alone.
+    """
+    state, out, cursor, count = {}, [], 0, 0
+    for m in _TOGGLE_RE.finditer(tex):
+        if m.start() < cursor or _in_latex_comment(tex, m.start()):
+            continue
+        cmd, name = m.group(1), m.group(2)
+        if cmd == 'newtoggle':
+            state.setdefault(name, False)
+        elif cmd in ('toggletrue', 'togglefalse'):
+            state[name] = cmd == 'toggletrue'
+        elif cmd == 'settoggle':
+            value = re.match(r'\s*\{\s*(true|false)\s*\}', tex[m.end():])
+            if value:
+                state[name] = value.group(1) == 'true'
+        elif name in state:
+            yes_open = re.match(r'\s*\{', tex[m.end():])
+            if not yes_open:
+                continue
+            yes_at = m.end() + yes_open.end() - 1
+            yes_end = _balanced_brace(tex, yes_at)
+            no_open = re.match(r'\s*\{', tex[yes_end:]) if yes_end > 0 else None
+            if not no_open:
+                continue
+            no_at = yes_end + no_open.end() - 1
+            no_end = _balanced_brace(tex, no_at)
+            if no_end < 0:
+                continue
+            take = state[name] if cmd == 'iftoggle' else not state[name]
+            chosen = (tex[yes_at + 1:yes_end - 1] if take
+                      else tex[no_at + 1:no_end - 1])
+            out.append(tex[cursor:m.start()])
+            out.append(chosen)
+            cursor = no_end
+            count += 1
+    out.append(tex[cursor:])
+    return ''.join(out), count
+
+
+_TEXT_SUPERSCRIPT_RE = re.compile(
+    r'\$\s*\^\s*\{\s*(?:\\rm\s+|\\rm(?=[^a-zA-Z])|\\mathrm\s*\{|\\textrm\s*\{)'
+    r'([A-Za-z0-9,.*\s]{1,24}?)\s*\}?\s*\}\s*\$')
+
+
+def text_superscripts(tex):
+    r"""`$^{\rm 48}$` -> `\textsuperscript{48}`. Returns (tex, n).
+
+    A superscript the author sets upright with `\rm` or `\mathrm` is text, an
+    affiliation mark, not a formula. higgs_atlas marks 3,023 authors that
+    way; as MathML its author list became one 730 KB paragraph, Calibre found
+    no point to split it at, and the EPUB was never made. `$^{2}$` and every
+    other formula are left alone.
+    """
+    return _TEXT_SUPERSCRIPT_RE.subn(lambda m: '\\textsuperscript{%s}'
+                                     % m.group(1).strip(), tex)
+
+
+def longtables_as_floats(tex):
+    r"""Each `longtable` as a `table` float holding a `tabular`. Returns (tex, n).
+
+    A longtable is a numbered table that may break across pages, which a book
+    page does not need. pandoc reads it into a grid table, and PaLM's
+    datasheet, with a list in five of its cells, came out a 50,000-character
+    grid that the chunker cut into four tables, every later table compared
+    against the wrong one. As a float it takes the path every other table
+    takes: kept as LaTeX, translated cell by cell, rendered with its lists.
+
+    The heads and feet a longtable repeats on each page are dropped; the first
+    head and the last foot stay. The caption and label move to the float,
+    above the table when the paper writes them before the first row.
+    """
+    out, cursor, count = [], 0, 0
+    for m in _LONGTABLE_RE.finditer(tex):
+        if m.start() < cursor:
+            continue
+        spec_end = _balanced_brace(tex, m.end() - 1)
+        end = _LONGTABLE_END_RE.search(tex, max(spec_end, 0))
+        if spec_end < 0 or not end:
+            continue
+        spec = tex[m.end():spec_end - 1]
+        body = tex[spec_end:end.start()]
+        parts, at, kinds = [], 0, []
+        for mark in _LT_MARK_RE.finditer(body):
+            parts.append(body[at:mark.start()])
+            kinds.append(mark.group(1))
+            at = mark.end()
+        parts.append(body[at:])
+        if kinds:
+            # Each part ends at the mark that follows it; the rows come last.
+            ended = dict(zip(kinds, parts))
+            head = ended.get('endfirsthead', ended.get('endhead', ''))
+            body = head + parts[-1] + ended.get('endlastfoot', '')
+        caption, label, above = '', '', False
+        c = _LT_CAPTION_RE.search(body)
+        if c:
+            close = _balanced_brace(body, c.end() - 1)
+            if close > 0:
+                caption = body[c.start():close]
+                above = not re.search(r'(?<!\\)&|\\\\', body[:c.start()])
+                tail = re.match(r'\s*(\\label\s*\{[^{}]*\})?\s*(\\\\)?', body[close:])
+                label = tail.group(1) or ''
+                body = body[:c.start()] + body[close + tail.end():]
+        if not label:
+            lm = re.search(r'\\label\s*\{[^{}]*\}', body)
+            if lm:
+                label = lm.group(0)
+                body = body[:lm.start()] + body[lm.end():]
+        head = caption + label
+        table = ('\\begin{table}\n\\centering\n%s\\begin{tabular}{%s}%s'
+                 '\\end{tabular}\n%s\\end{table}'
+                 % (head + '\n' if above and head else '', spec, body,
+                    head + '\n' if head and not above else ''))
+        out.append(tex[cursor:m.start()])
+        out.append(table)
+        cursor = end.end()
+        count += 1
+    out.append(tex[cursor:])
+    return ''.join(out), count
+
+
+_REFS_END_RE = re.compile(
+    r'\\end\s*\{thebibliography\}|\\bibliography\s*\{[^{}]*\}'
+    r'|\\printbibliography(?:\[[^\]]*\])?')
+_NEXT_SECTION_RE = re.compile(
+    r'\\(?:part|chapter|section|subsection)\*?\s*(?:\[[^\]]*\]\s*)?\{')
+_FLOAT_OPEN_RE = re.compile(r'\\begin\s*\{(figure|table|SCfigure)(\*?)\}')
+# What may stand between the list and the next section beside the floats.
+_BETWEEN_RE = re.compile(
+    r'\\appendix\b|\\clearpage\b|\\newpage\b|\\cleardoublepage\b'
+    r'|\\bibliographystyle\s*\{[^{}]*\}|\s+')
+
+
+def floats_out_of_references(tex):
+    r"""Move floats written between the reference list and the next section
+    into that section, after its first paragraph. Returns (tex, n).
+
+    VAE writes Figures 4 and 5 after `\appendix` and before
+    `\section{Visualisations}`; LaTeX could not fit them on the references'
+    last page and set them after the section's opening paragraph. pandoc
+    keeps source order, so the book printed both figures between the last
+    reference and appendix A, belonging to neither. Only when nothing but
+    floats, `\appendix`, page breaks and comments stand in that gap.
+    """
+    ends = list(_REFS_END_RE.finditer(tex))
+    if not ends:
+        return tex, 0
+    start = ends[-1].end()
+    section = _NEXT_SECTION_RE.search(tex, start)
+    if not section:
+        return tex, 0
+    gap = tex[start:section.start()]
+    floats, rest, at = [], [], 0
+    for m in _FLOAT_OPEN_RE.finditer(gap):
+        if m.start() < at:
+            continue
+        close = re.compile(r'\\end\s*\{%s%s\}' % (m.group(1), re.escape(m.group(2))))
+        c = close.search(gap, m.end())
+        if not c:
+            return tex, 0
+        rest.append(gap[at:m.start()])
+        floats.append(gap[m.start():c.end()])
+        at = c.end()
+    rest.append(gap[at:])
+    residue = re.sub(r'(?<!\\)%[^\n]*', '', ''.join(rest))
+    if not floats or _BETWEEN_RE.sub('', residue):
+        return tex, 0
+    head_end = _balanced_brace(tex, section.end() - 1)
+    if head_end < 0:
+        return tex, 0
+    # The end of the section's first paragraph, unless something structural
+    # comes first; then straight after the heading.
+    insert = head_end
+    body = re.match(r'(?:\s*\\label\s*\{[^{}]*\})?\s*', tex[head_end:])
+    first = head_end + body.end()
+    blank = re.compile(r'\n[ \t]*\n').search(tex, first)
+    stop = blank.start() if blank else len(tex)
+    if first < stop and not re.match(r'\\(?:begin|section|subsection|part|chapter)\b',
+                                     tex[first:]):
+        insert = stop
+    moved = '\n\n' + '\n\n'.join(floats) + '\n'
+    out = (tex[:start] + ''.join(rest) + tex[section.start():insert] + moved
+           + tex[insert:])
+    return out, len(floats)
+
+
+def _anchor_bibliography(tex):
+    for m in _BIBLIOGRAPHY_CMD_RE.finditer(tex):
+        line_start = tex.rfind('\n', 0, m.start()) + 1
+        if re.search(r'(?<!\\)%', tex[line_start:m.start()]):
+            continue
+        return tex[:m.end()] + '\n\n%s\n\n' % _BIB_ANCHOR + tex[m.end():], True
+    return tex, False
+
+
+def _is_anchor(block):
+    return (block.get('t') == 'Para' and len(block.get('c', [])) == 1
+            and block['c'][0].get('t') == 'Str'
+            and block['c'][0].get('c') == _BIB_ANCHOR)
+
+
+def _move_refs_to_anchor(tree):
+    """Put the `refs` Div where the anchor paragraph is. True if moved."""
+    blocks = tree.get('blocks', [])
+    refs = [i for i, b in enumerate(blocks)
+            if b.get('t') == 'Div' and b['c'][0][0] == 'refs']
+    anchors = [i for i, b in enumerate(blocks) if _is_anchor(b)]
+    if len(refs) != 1 or len(anchors) != 1 or refs[0] < anchors[0]:
+        return False
+    div = blocks.pop(refs[0])
+    blocks[anchors[0]] = div
+    return True
+
+
+def _drop_anchor(tree):
+    tree['blocks'] = [b for b in tree.get('blocks', []) if not _is_anchor(b)]
+
+
+# The year letter of an author-year label: `Wang et al. 2020a`.
+_LABEL_LETTER_RE = re.compile(r'^(.*\S)\s+(\d{4})([a-z])$')
+# A citeproc year token: `2020a`, `(2020a,`, `2020b).`
+_YEAR_TOKEN_RE = re.compile(r'^(\W*)(\d{4})([a-z])(\W*)$')
+
+
+def bbl_year_letters(citation_map):
+    """{key: (authors, year, letter)} for each `.bbl` label carrying a letter."""
+    out = {}
+    for key, label in (citation_map or {}).items():
+        m = _LABEL_LETTER_RE.match(label)
+        if m:
+            out[key] = (m.group(1), m.group(2), m.group(3))
+    return out
+
+
+def _walk_inlines(node, fn):
+    """Call fn(list) on every inline list under node, depth first."""
+    if isinstance(node, dict):
+        for value in node.values():
+            _walk_inlines(value, fn)
+    elif isinstance(node, list):
+        if node and all(isinstance(x, dict) and 't' in x for x in node):
+            fn(node)
+        for value in node:
+            _walk_inlines(value, fn)
+
+
+def _inline_text(node):
+    if isinstance(node, dict):
+        if node.get('t') == 'Str':
+            return node['c']
+        if node.get('t') in ('Space', 'SoftBreak', 'LineBreak'):
+            return ' '
+        return _inline_text(node.get('c'))
+    if isinstance(node, list):
+        return ''.join(_inline_text(x) for x in node)
+    return ''
+
+
+def align_year_letters(tree, letters):
+    r"""Give citeproc's year letters the `.bbl`'s order. Returns the count.
+
+    citeproc letters two works by the same authors in the same year by its own
+    sort, BibTeX by its own; ViT cites Axial-DeepLab twice (ECCV and arXiv,
+    same title) and the book's 2020a/2020b were the original's 2020b/2020a.
+    A table citation is rendered from the `.bbl` (`latex_tables`), so the two
+    disagreed inside one book. citeproc takes no letter from the `.bib`, so
+    its output is relabelled: per group (authors, year) whose letters are a
+    permutation of the `.bbl`'s, in the reference entries (`ref-<key>`) and in
+    every Cite whose text names that group's authors before the year.
+    """
+    entries = {}
+
+    def find_entries(node):
+        if isinstance(node, dict):
+            if node.get('t') == 'Div':
+                ident = node['c'][0][0]
+                if ident.startswith('ref-'):
+                    entries[ident[4:]] = node
+            for value in node.values():
+                find_entries(value)
+        elif isinstance(node, list):
+            for value in node:
+                find_entries(value)
+
+    find_entries(tree.get('blocks', []))
+
+    def year_tokens(node, year):
+        found = []
+
+        def visit(inlines):
+            for item in inlines:
+                if item.get('t') == 'Str':
+                    m = _YEAR_TOKEN_RE.match(item['c'])
+                    if m and m.group(2) == year:
+                        found.append(item)
+
+        _walk_inlines(node, visit)
+        return found
+
+    groups = {}
+    for key, (authors, year, letter) in letters.items():
+        groups.setdefault((authors, year), []).append(key)
+    swaps = {}
+    for (authors, year), keys in groups.items():
+        given = {}
+        for key in keys:
+            tokens = year_tokens(entries.get(key, {}), year)
+            if not tokens:
+                break
+            given[key] = _YEAR_TOKEN_RE.match(tokens[0]['c']).group(3)
+        else:
+            want = {k: letters[k][2] for k in keys}
+            if sorted(given.values()) == sorted(want.values()) \
+                    and given != want:
+                swaps[(authors, year)] = {given[k]: want[k] for k in keys}
+    if not swaps:
+        return 0
+    count = 0
+
+    def relabel(item, table):
+        m = _YEAR_TOKEN_RE.match(item['c'])
+        new = table.get(m.group(3))
+        if new and new != m.group(3):
+            item['c'] = m.group(1) + m.group(2) + new + m.group(4)
+            return True
+        return False
+
+    for (authors, year), table in swaps.items():
+        for key in groups[(authors, year)]:
+            for item in year_tokens(entries[key], year)[:1]:
+                count += relabel(item, table)
+        # The list then reads 2020b before 2020a; put the group's entries
+        # back in letter order, in the slots they already hold.
+        mine = {id(entries[k]): letters[k][2] for k in groups[(authors, year)]}
+
+        def reorder(node):
+            if isinstance(node, list):
+                slots = [i for i, x in enumerate(node) if id(x) in mine]
+                if len(slots) > 1:
+                    ordered = sorted((node[i] for i in slots),
+                                     key=lambda x: mine[id(x)])
+                    for i, x in zip(slots, ordered):
+                        node[i] = x
+                    return
+                for x in node:
+                    reorder(x)
+            elif isinstance(node, dict):
+                for x in node.values():
+                    reorder(x)
+
+        reorder(tree.get('blocks', []))
+
+    def visit_cite(inlines):
+        nonlocal count
+        for cite in inlines:
+            if cite.get('t') != 'Cite':
+                continue
+            # The authors stand between the last `;` and the year.
+            segment = ''
+            for item in cite['c'][1]:
+                text = _inline_text(item).replace('\xa0', ' ')
+                if item.get('t') == 'Str':
+                    m = _YEAR_TOKEN_RE.match(text)
+                    if m:
+                        hits = [table for (authors, year), table in swaps.items()
+                                if year == m.group(2) and authors in segment]
+                        if len(hits) == 1:
+                            count += relabel(item, hits[0])
+                segment += text
+                if ';' in text:
+                    segment = text.rsplit(';', 1)[1]
+
+    _walk_inlines(tree.get('blocks', []), visit_cite)
+    return count
+
+
+def _full_author_csl(pypandoc):
+    r"""pandoc's own default style, listing every author in the reference list.
+
+    The default (Chicago author-date) cuts a reference to three names and
+    "et al." from seven authors on. The papers this reads print them all --
+    natbib's plainnat, the style of 2609.11801, names every author -- and a
+    reader of the translation had 44 entries shortened that the original
+    gives in full. In-text citations keep the default's "et al.". Returns a
+    temporary file's path, or None to fall back to the default.
+
+    It also prints an entry's `note`, which the default prints for no type
+    at all. plainnat prints it, so the reader lost what the authors put
+    there: 2609.11801's OpenAI entry ends "Accessed: 2026-08-24" in the
+    paper and stopped at the address in the book.
+    """
+    try:
+        exe = pypandoc.get_pandoc_path()
+        style = subprocess.run([exe, '--print-default-data-file', 'default.csl'],
+                               capture_output=True, timeout=30).stdout.decode('utf-8')
+    except Exception:          # no style to adjust: the default one still works
+        return None
+    patched, n = re.subn(
+        r'(<bibliography\b[^>]*?)\s+et-al-min="\d+"\s+et-al-use-first="\d+"',
+        r'\1', style, count=1)
+    if not n:
+        return None
+    # Last in the entry, as plainnat sets it. The macro's group already
+    # joins its parts with ". ". A pandoc whose style has moved on keeps the
+    # author fix above without this one.
+    patched = re.sub(
+        r'(<macro name="bibliography-author-date">.*?<else>.*?'
+        r'<text variable="references"/>)',
+        r'\1\n          <text variable="note"/>', patched, count=1,
+        flags=re.DOTALL)
+    fd, path = tempfile.mkstemp(suffix='.csl', prefix='translate_book_')
+    with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(patched)
+    return path
+
+
+_PANDOC_HEAP = '4g'
+
+
+def latex_to_markdown(flat_tex, tex_dir, root, bib_files=None,
+                      year_letters=None):
     """Convert flattened LaTeX to markdown via pandoc (through pypandoc)."""
     try:
         import pypandoc
@@ -1914,7 +3630,12 @@ def latex_to_markdown(flat_tex, tex_dir, root, bib_files=None):
         print("pypandoc not found. Install with: pip install pypandoc")
         return None
 
-    extra = ['--wrap=none', f'--resource-path={tex_dir}{os.pathsep}{root}']
+    # A heap ceiling, as pandoc's manual advises for input it did not write.
+    # Two macros calling each other through `\ensuremath` are a loop pandoc's
+    # own check misses; higgs_atlas's pandoc grew to 160 GB before it was
+    # killed. With the ceiling it stops with "Heap exhausted".
+    extra = ['+RTS', '-M%s' % _PANDOC_HEAP, '-RTS', '--wrap=none',
+             f'--resource-path={tex_dir}{os.pathsep}{root}']
     if bib_files:
         # Without citeproc every \cite lands in the output as a literal
         # `[@bibtexkey]`, so the reader sees raw keys instead of citations.
@@ -1930,15 +3651,46 @@ def latex_to_markdown(flat_tex, tex_dir, root, bib_files=None):
         print(f"Protected {protected} `table` float(s) from pandoc's grid-table "
               f"writer, which cannot express a \\multicolumn span")
 
+    csl = None
     try:
-        out = restore_table_floats(pypandoc.convert_text(
-            tex, _WRITER, format=_READER, extra_args=extra
-        ))
+        if bib_files:
+            csl = _full_author_csl(pypandoc)
+            if csl:
+                extra.append(f'--csl={csl}')
+            tex = nocite_every_cited_key(tex)
+            tex, anchored = _anchor_bibliography(tex)
+            # Two passes, so the reference list can be moved in pandoc's own
+            # document tree before the markdown writer flattens it: the writer
+            # runs with -native_divs, which leaves nothing to find it by.
+            tree = json.loads(pypandoc.convert_text(
+                tex, 'json', format=_READER, extra_args=extra))
+            if anchored and _move_refs_to_anchor(tree):
+                print("Bibliography: the reference list stays where the paper "
+                      "put it, ahead of the appendix")
+            _drop_anchor(tree)
+            if year_letters:
+                n = align_year_letters(tree, year_letters)
+                if n:
+                    print(f"Year letters: {n} label(s) relabelled to the "
+                          f".bbl's order")
+            # `-citations`: in one pass the writer prints what citeproc
+            # rendered; reading the tree back in a second pass it would
+            # print every citation as its `[@key]` instead.
+            md = pypandoc.convert_text(json.dumps(tree), _WRITER + '-citations',
+                                       format='json', extra_args=['--wrap=none'])
+        else:
+            md = pypandoc.convert_text(tex, _WRITER, format=_READER,
+                                       extra_args=extra)
+        out = restore_table_floats(md)
         # pandoc emits CRLF here; normalize before any newline-sensitive
         # processing or writing. See normalize_newlines().
         return normalize_newlines(out)
     except Exception as e:
         print(f"LaTeX to markdown conversion failed: {e}")
+        if 'Heap exhausted' in str(e):
+            print(f"  pandoc reached its {_PANDOC_HEAP} ceiling. A paper needs "
+                  f"far less; this is a macro expanding without end, usually "
+                  f"two definitions that call each other.")
         bad = _BIB_READ_ERROR_RE.search(str(e))
         if bad:
             # The generic advice below this ("fix the cause reported above")
@@ -1957,6 +3709,12 @@ def latex_to_markdown(flat_tex, tex_dir, root, bib_files=None):
                   f"the equations and the citations of a paper whose own "
                   f"bibliography will not parse.")
         return None
+    finally:
+        if csl:
+            try:
+                os.remove(csl)
+            except OSError:
+                pass
 
 
 # --- post-processing --------------------------------------------------------
@@ -1981,12 +3739,196 @@ def repair_display_math(text):
     return text
 
 
+_DISPLAY_ENV_OPEN_RE = re.compile(
+    r'\\begin\{(IEEEeqnarray|alignat|equation|align|gather|multline'
+    r'|eqnarray|flalign|empheq|dmath)(\*?)\}')
+
+
+def split_display_groups(text):
+    r"""A `$$` holding several displays becomes one `$$` per display. (text, n).
+
+    pandoc writes a `subequations` group as one display holding every
+    equation in it: planck's (69a) to (69d) arrived as four `equation`
+    environments in one `$$`, set side by side as one formula far wider than
+    the page, under one number where the paper prints four.
+    """
+    count = 0
+
+    def split(m):
+        nonlocal count
+        body = m.group(1)
+        parts, cursor = [], 0
+        for env in _DISPLAY_ENV_OPEN_RE.finditer(body):
+            if env.start() < cursor:
+                continue
+            if body[cursor:env.start()].strip():
+                return m.group(0)          # something else between them
+            name = env.group(1) + env.group(2)
+            inner = latex_rows.env_body(body, env.end(), env.group(1))
+            close = re.compile(r'\\end\{%s\}' % re.escape(name)).match(
+                body, env.end() + len(inner))
+            if not close:
+                return m.group(0)
+            parts.append(body[env.start():close.end()])
+            cursor = close.end()
+        if len(parts) < 2 or body[cursor:].strip():
+            return m.group(0)
+        count += len(parts) - 1
+        return '\n'.join('$$%s$$' % p for p in parts)
+
+    text = re.sub(r'(?<!\\)\$\$(.*?)(?<!\\)\$\$', split, text, flags=re.S)
+    return text, count
+
+
 def strip_pandoc_divs(text):
     """Drop `:::` fenced-div wrapper lines while keeping their contents."""
     return '\n'.join(
         line for line in text.split('\n')
         if not re.match(r'^\s*:{3,}\s*(\{[^}]*\}|[A-Za-z][\w-]*)?\s*$', line)
     )
+
+
+_FIGURE_DIV_RE = re.compile(r'(?m)^(:{3,})[ \t]*\{([^}\n]*\.figure\b[^}\n]*)\}[ \t]*$')
+_CAPTION_DIV_RE = re.compile(r'(?m)^(:{3,})[ \t]*caption[ \t]*\n')
+
+
+def badge_imageless_figures(text, temp_dir, lang=None):
+    r"""Put "그림 N (Fig. N)" on the caption of a figure that shows no image.
+
+    The build numbers a figure caption by finding the figure's images, which
+    survive translation. A figure of text or of a table has none: gpt3's 51
+    formatted dataset examples (Figures G.1 to G.51) and its generated news
+    articles (3.14 to 3.17) reached the book as a table or prose and a
+    caption that said nothing a reader could match to "그림 G.12". After
+    translation nothing marks which paragraph is the caption, so it is done
+    here, in pandoc's figure div, with the number LaTeX gives it.
+
+    Returns (text, count). A figure with no label is left as it is: its place
+    among the floats is not something a div can be matched to safely.
+    """
+    if not temp_dir:
+        return text, 0
+    import layout
+    import numbering
+    words = layout.get_lang_config(lang) if lang else layout.DEFAULT_LANG_CONFIG
+    word = words.get('figure_label', 'Figure')
+    flat = os.path.join(temp_dir, 'flat.tex')
+    if not os.path.isfile(flat):
+        return text, 0
+    with open(flat, encoding='utf-8', errors='replace') as fh:
+        source = numbering.strip_tex_comments(fh.read())
+    by_label = {}
+    for unit in numbering.float_units(source):
+        region = source[unit['start']:unit['stop']]
+        # A figure that shows an image, or a drawing cropped into one, is
+        # numbered by its images at build time. Neural ODE's Figure 5 is
+        # drawn panels whose caption div came out empty here, and badging it
+        # left `**그림 5 (Fig. 5)** :::` on the page.
+        if unit['kind'] != 'figure' or unit['number'] is None \
+                or '\\includegraphics' in region \
+                or re.search(r'\\begin\{(?:tikzpicture|pgfpicture|picture)\}'
+                             r'|\\input\s*\{', region):
+            continue
+        for label in unit['labels']:
+            by_label.setdefault(label, unit['number'])
+    if not by_label:
+        return text, 0
+    count, pieces, cursor = 0, [], 0
+    for m in _FIGURE_DIV_RE.finditer(text):
+        if m.start() < cursor:
+            continue
+        fence = m.group(1)
+        close = re.compile(r'(?m)^%s[ \t]*$' % re.escape(fence))
+        end = close.search(text, m.end())
+        if not end:
+            continue
+        body = text[m.end():end.start()]
+        # A label may hold a space -- gpt3's `eval:ANLI R2` -- and pandoc
+        # writes it as it is, so the id runs up to the first class or
+        # attribute, not to the first space.
+        ident = re.match(r'\s*#(.*?)\s+(?=\.|[\w-]+=)', m.group(2) + ' .')
+        number = by_label.get(ident.group(1)) if ident else None
+        caption = _CAPTION_DIV_RE.search(body)
+        if '![' in body or number is None or not caption \
+                or body[caption.end():].lstrip().startswith(':'):
+            continue
+        badge = '%s %s' % (word, number)
+        if word != 'Figure':
+            badge += ' (Fig. %s)' % number
+        at = m.end() + caption.end()
+        if text.startswith('**' + badge, at):
+            continue
+        pieces.append(text[cursor:at])
+        pieces.append('**%s** ' % badge)
+        cursor = at
+        count += 1
+    pieces.append(text[cursor:])
+    return ''.join(pieces), count
+
+
+def join_adjacent_inline_math(text):
+    r"""`$a$$b$` -> `${a}{b}$`. Returns (text, count).
+
+    Two formulas with nothing between them print as one. pandoc writes them
+    back to back, and every `$$...$$` pattern downstream reads the `$$` in
+    the middle as a display opening: planck's `{$\rm{\Lambda CDM}$}$+A_{\rm
+    L}$` paired every later `$$` the wrong way, and the display repair
+    then took the blank lines out of 1,700 characters of prose -- a section
+    heading and a figure became one paragraph. Braced, each keeps its own
+    scope, so the formula is the same.
+
+    Walked like pandoc reads it: a `$$` outside any formula opens a display,
+    a `$` opens an inline formula, and a `$` right after an inline formula
+    closes is the next one opening. Code spans are skipped.
+    """
+    out, i, n, count = [], 0, len(text), 0
+    while i < n:
+        ch = text[i]
+        if ch == '`':
+            run = len(text[i:]) - len(text[i:].lstrip('`'))
+            ticks = text[i:i + run]
+            end = text.find(ticks, i + run)
+            stop = end + run if end >= 0 else i + run
+            out.append(text[i:stop])
+            i = stop
+            continue
+        if ch == '\\' and i + 1 < n:
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        if ch != '$':
+            out.append(ch)
+            i += 1
+            continue
+        if text.startswith('$$', i):
+            end = text.find('$$', i + 2)
+            stop = end + 2 if end >= 0 else n
+            out.append(text[i:stop])
+            i = stop
+            continue
+        parts, j = [], i
+        # After a formula closes, `$$` would open a display, not a formula.
+        while j < n and text[j] == '$' and not text.startswith('$$', j):
+            m = _INLINE_MATH_AT_RE.match(text, j)
+            if not m:
+                break
+            parts.append(m.group(1))
+            j = m.end()
+        if len(parts) > 1:
+            out.append('$' + ''.join('{%s}' % p for p in parts) + '$')
+            count += len(parts) - 1
+            i = j
+        elif parts:
+            out.append(text[i:j])
+            i = j
+        else:
+            out.append(ch)
+            i += 1
+    return ''.join(out), count
+
+
+# One inline formula as pandoc writes it: no `$` inside, no blank line.
+_INLINE_MATH_AT_RE = re.compile(r'\$((?:[^$\\\n]|\\.|\n(?!\n))+?)\$')
 
 
 def clean_cross_references(text):
@@ -2008,8 +3950,11 @@ def clean_cross_references(text):
 # single escape -- `\begingroup\postdisplaypenalty=10000` is two -- and a
 # pattern that stopped after the first never matched such a span at all, so
 # it was not cleaned, not dropped, and printed to the reader in monospace.
+# The space pandoc keeps after a bare command is allowed before the closing
+# backtick: gpt3's `` `\footnotesize `{=latex} `` was not matched, and 53
+# `{=latex}` stubs stood in its book.
 _RAW_INLINE_RE = re.compile(
-    r'`((?:\\[a-zA-Z@]+(?:\s*(?:\{[^{}]*\}|\[[^\[\]]*\]|=[-\d.]+[a-z]*))*)+)'
+    r'`((?:\\[a-zA-Z@]+(?:\s*(?:\{[^{}]*\}|\[[^\[\]]*\]|=[-\d.]+[a-z]*))*\s*)+)'
     r'`\{=latex\}')
 _LAYOUT_ONLY = re.compile(
     r'^\\(?:looseness|vspace|hspace|noindent|centering|small|footnotesize'
@@ -2026,6 +3971,14 @@ _LAYOUT_ONLY = re.compile(
     r'|begingroup|endgroup|penalty|postdisplaypenalty|predisplaypenalty'
     r'|interlinepenalty|widowpenalty|clubpenalty|displaybreak|nobreak'
     r'|goodbreak|phantomsection|leavevmode|protect|relax'
+    # Book-class matter switches and page styles: unet's
+    # `\frontmatter\pagestyle{headings}` printed in monospace once its
+    # trailing space stopped hiding it from this pass.
+    r'|frontmatter|mainmatter|backmatter|pagestyle|thispagestyle'
+    # An index entry prints nothing where it stands: randmat's
+    # `\index{Net}` left an empty code span in its Definition 1.
+    r'|index'
+    r'|tiny|large|Large|LARGE|huge|Huge|tt|ttfamily|rmfamily|sffamily'
     r'|label)\b')
 # The same alternation, unanchored, to ask a different question: is there
 # anything left once every layout directive is removed? One escape can hold
@@ -2049,6 +4002,10 @@ def clean_raw_inline_latex(text):
     """
     def handle(m):
         cmd = m.group(1).strip()
+        # `\space` is a space. PaLM writes `PaLM\space 540B`, and kept as
+        # code it printed `\space` between the name and the size.
+        if re.fullmatch(r'(?:\\space\s*)+', cmd):
+            return ' '
         # Ask what is LEFT, not what it starts with. An escape can hold
         # several directives, and a span whose layout command is followed by
         # text the reader needs must keep that text.
@@ -2161,14 +4118,26 @@ def _rasterize_pdf(src, dest, page_no=1):
 
 
 def _eps_to_pdf(src, work_dir):
-    """Convert EPS via epstopdf (shipped with MiKTeX/TeX Live), if available."""
+    """Convert EPS via epstopdf (shipped with MiKTeX/TeX Live), if available.
+
+    An EPS file is a PostScript program, and this one came from arXiv, so
+    Ghostscript runs it sandboxed. `--safer` is epstopdf's default but is
+    said out loud so no installation's default decides it; with it, an EPS
+    that opens a file for writing stops on /invalidfileaccess. `--restricted`
+    also refuses Ghostscript options and any output path that is absolute or
+    climbs out, which is why the output is named relative to `work_dir` and
+    epstopdf runs there.
+    """
     tool = shutil.which('epstopdf')
     if not tool:
         return None
-    out = os.path.join(work_dir, os.path.basename(os.path.splitext(src)[0]) + '.pdf')
+    name = re.sub(r'[^A-Za-z0-9_-]', '_',
+                  os.path.basename(os.path.splitext(src)[0])) + '.pdf'
+    out = os.path.join(work_dir, name)
     try:
-        result = subprocess.run([tool, f'--outfile={out}', src],
-                                capture_output=True, text=True,
+        result = subprocess.run([tool, '--safer', '--restricted',
+                                 f'--outfile={name}', os.path.abspath(src)],
+                                cwd=work_dir, capture_output=True, text=True,
                                 encoding='utf-8', errors='replace', timeout=120)
         if result.returncode == 0 and os.path.isfile(out):
             return out
@@ -2299,8 +4268,20 @@ def resolve_images(text, tex_dir, root, temp_dir, work_dir):
 
 
 def postprocess_markdown(text, tex_dir, root, temp_dir, work_dir,
-                         citation_map=None):
+                         citation_map=None, lang=None):
     """Repair and normalize pandoc's LaTeX output. Order matters."""
+    # First: every pass below that pairs `$$` would otherwise pair across it.
+    text, joined = join_adjacent_inline_math(text)
+    if joined:
+        print(f"Joined {joined} pair(s) of formulas written back to back "
+              f"($a$$b$); read as a display opening they shifted every later "
+              f"one")
+    # Before the divs go: they are the only place a figure without an image
+    # can still be told apart from the prose around it.
+    text, badged = badge_imageless_figures(text, temp_dir, lang)
+    if badged:
+        print(f"Numbered the caption of {badged} figure(s) that show text or a "
+              f"table rather than an image")
     text = strip_pandoc_divs(text)
     text = clean_cross_references(text)
     text = resolve_citation_keys(text, citation_map)
@@ -2311,6 +4292,10 @@ def postprocess_markdown(text, tex_dir, root, temp_dir, work_dir,
     # terminates `$$` math in pandoc's markdown reader. Repairing first would
     # therefore miss every equation that carried a label.
     text = repair_display_math(text)
+    text, split = split_display_groups(text)
+    if split:
+        print(f"Split {split} display(s) out of grouped formulas "
+              f"(subequations); written as one they ran off the page")
     text = resolve_images(text, tex_dir, root, temp_dir, work_dir)
     text = re.sub(r'\n{4,}', '\n\n\n', text)
     return text.strip() + '\n'
@@ -2320,7 +4305,7 @@ def postprocess_markdown(text, tex_dir, root, temp_dir, work_dir,
 # Entry point
 # =============================================================================
 
-def build(input_file, temp_dir, arxiv_id, allow_network=True):
+def build(input_file, temp_dir, arxiv_id, allow_network=True, lang=None):
     """Produce input.md + images/ in temp_dir from arXiv LaTeX source.
 
     Returns (ok, metadata). On any failure returns (False, {}) so convert.py can
@@ -2360,6 +4345,11 @@ def build(input_file, temp_dir, arxiv_id, allow_network=True):
     print(f"Main LaTeX file: {os.path.relpath(main_tex, work_dir)}")
 
     flat = flatten_tex(main_tex, work_dir)
+    # First, before anything reads a file name or a figure out of the text.
+    flat, toggled = resolve_toggles(flat)
+    if toggled:
+        print(f"Evaluated {toggled} etoolbox \\iftoggle choice(s) the way the "
+              f"paper's own toggles set them")
     if not flat.strip():
         print("Flattened LaTeX source is empty.")
         return False, {}
@@ -2374,13 +4364,17 @@ def build(input_file, temp_dir, arxiv_id, allow_network=True):
     if mended:
         print(f"Bibliography: {mended} entry(ies) closed with a brace pandoc "
               f"read as literal text; BibTeX had already closed them")
+    addresses = sum(howpublished_urls(p) for p in bib_files)
+    if addresses:
+        print(f"Bibliography: {addresses} web address(es) moved from "
+              f"howpublished to url; pandoc prints howpublished as a publisher")
     if not bib_files:
-        flat = inline_bibliography(flat, work_dir)
+        flat = inline_bibliography(flat, work_dir, main_tex)
 
     flat, front_sections = sectionize_front_matter(flat)
     if front_sections:
-        print(f"Front matter: {front_sections} environment(s) kept as sections "
-              f"(pandoc drops abstract/keywords as metadata otherwise)")
+        print(f"Front matter: {front_sections} abstract/keywords block(s) kept "
+              f"as sections (pandoc drops them as metadata otherwise)")
 
     # The paper's own shorthand, before pandoc reads the source. A `.sty` is
     # never `\input`, so `flatten_tex` does not inline it and pandoc never sees
@@ -2388,9 +4382,21 @@ def build(input_file, temp_dir, arxiv_id, allow_network=True):
     # at the reader. resnet's finished book had `\ie` mid-sentence five times.
     # Done here rather than inside latex_to_markdown so flat.tex, the markdown
     # and everything downstream that re-reads flat.tex agree on one source.
+    sources = paper_macros.shipped_sources(flat, work_dir)
     flat, macro_report = paper_macros.expand_in_source(
-        flat, paper_macros.shipped_sources(flat, work_dir),
-        paper_text=read_pdf_text(input_file))
+        flat, sources, paper_text=read_pdf_text(input_file))
+    flat, math_defined = paper_macros.math_definitions(flat, sources)
+    flat, symbols = paper_macros.package_symbol_definitions(flat)
+    if symbols:
+        print(f"Defined {len(symbols)} font-package symbol(s) the tarball "
+              f"does not ship: " + ', '.join('\\' + n for n in symbols))
+    flat, both_modes = paper_macros.mode_free_definitions(flat)
+    if both_modes:
+        print(f"Defined {len(both_modes)} \\ifmmode macro(s) for formula and "
+              f"prose alike: " + ', '.join('\\' + n for n in both_modes[:8]))
+    if math_defined:
+        print(f"Defined {len(math_defined)} package macro(s) the formulas use "
+              f"for pandoc: " + ', '.join('\\' + n for n in math_defined[:8]))
     for name, source in sorted(macro_report.get('decided', {}).items()):
         print(f"\\{name} has competing definitions; the printed paper picks "
               f"the one in {source}")
@@ -2399,6 +4405,31 @@ def build(input_file, temp_dir, arxiv_id, allow_network=True):
         print(f"Expanded {sum(macro_report['expanded'].values())} call(s) of "
               f"the paper's own macros: "
               + ', '.join(f'\\{k} x{v}' for k, v in top[:6]))
+    flat, declared = declare_class_theorems(flat)
+    if declared:
+        print(f"Declared {declared} theorem-like environment(s) the document "
+              f"class defines; pandoc reads only declared ones")
+    flat, tagged = number_manually_tagged_rows(flat)
+    if tagged:
+        print(f"Rewrote {tagged} starred display(s) the paper numbers by hand "
+              f"(\\addtocounter + \\tag) as ordinary numbered ones")
+    flat, drawn = drawn_figures.crop_drawn_figures(
+        flat, input_file, os.path.dirname(main_tex))
+    if drawn:
+        print(f"Cropped {len(drawn)} figure(s) drawn in TikZ/PGF from the "
+              f"original PDF: " + ', '.join('Figure %s' % n for n, _f in drawn))
+    flat, marks = text_superscripts(flat)
+    if marks:
+        print(f"Wrote {marks} upright superscript mark(s) ($^{{\\rm 48}}$) as "
+              f"text superscripts rather than formulas")
+    flat, longs = longtables_as_floats(flat)
+    if longs:
+        print(f"Set {longs} longtable(s) as table floats, so they take the "
+              f"raw-table path and keep the lists inside their cells")
+    flat, moved = floats_out_of_references(flat)
+    if moved:
+        print(f"Moved {moved} float(s) from between the reference list and the "
+              f"next section into that section, where the paper prints them")
     # Reported, not swallowed. A refusal leaves the name printing verbatim in
     # the book, and the silent version of that is how it went unnoticed until
     # a reader found `\ie` in the middle of a Korean sentence (K110).
@@ -2421,15 +4452,18 @@ def build(input_file, temp_dir, arxiv_id, allow_network=True):
             f.write('\n'.join(macros) + '\n')
         print(f"Extracted {len(macros)} math macro definition(s)")
 
-    md = latex_to_markdown(flat, os.path.dirname(main_tex), work_dir,
-                           bib_files=bib_files)
+    md = latex_to_markdown(
+        flat, os.path.dirname(main_tex), work_dir, bib_files=bib_files,
+        year_letters=bbl_year_letters(build_citation_map(work_dir, main_tex))
+        if bib_files else None)
     if md is None:
         return False, {}
 
     # Only needed when citeproc could not run (no .bib in the source).
-    citation_map = {} if bib_files else build_citation_map(work_dir)
+    citation_map = {} if bib_files else build_citation_map(work_dir, main_tex)
     md = postprocess_markdown(md, os.path.dirname(main_tex), work_dir,
-                              temp_dir, work_dir, citation_map=citation_map)
+                              temp_dir, work_dir, citation_map=citation_map,
+                              lang=lang)
 
     empty_reason = no_latex_body(flat, md)
     if empty_reason:

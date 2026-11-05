@@ -49,6 +49,26 @@ class Citations(unittest.TestCase):
         got, _n = mb.resolve_fragment_citations(r'\citet{clark-2018}', labels)
         self.assertEqual(got, 'Clark et al. (2018)')
 
+    def test_each_natbib_form_prints_as_natbib_prints_it(self):
+        labels = mb.build_citation_labels(BIB)
+        cases = {r'\citeauthor{clark-2018}': 'Clark et al.',
+                 r'\citealt{clark-2018}': 'Clark et al. 2018',
+                 r'\citealp{clark-2018}': 'Clark et al., 2018',
+                 r'\citeyear{clark-2018}': '2018',
+                 r'\citeyearpar{clark-2018}': '(2018)',
+                 r'\citet*{clark-2018}': 'Clark et al. (2018)',
+                 r'\Citet{clark-2018}': 'Clark et al. (2018)'}
+        for tex, want in cases.items():
+            self.assertEqual(mb.resolve_fragment_citations(tex, labels)[0],
+                             want, tex)
+
+    def test_citet_of_two_keys_gives_each_its_year(self):
+        labels = mb.build_citation_labels(BIB)
+        got, _n = mb.resolve_fragment_citations(
+            r'\citet{hendrycks-2021,clark-2018}', labels)
+        self.assertEqual(got,
+                         'Hendrycks et al. (2021a); Clark et al. (2018)')
+
     def test_two_keys_in_one_call(self):
         labels = mb.build_citation_labels(BIB)
         got, _n = mb.resolve_fragment_citations(
@@ -66,6 +86,106 @@ class Citations(unittest.TestCase):
         labels = mb.build_citation_labels(BIB)
         text = r'\citep{clark-2018,unknown-key}'
         self.assertEqual(mb.resolve_fragment_citations(text, labels)[0], text)
+
+    def test_a_numbered_list_gives_the_number_the_body_prints(self):
+        # ResNet: `VGG \cite{Simonyan2015} (ILSVRC'14)` lost its citation.
+        bib = ('\\begin{thebibliography}{10}\n\\bibitem{Bengio1994} A.\n'
+               '\\bibitem{Simonyan2015} B.\n\\end{thebibliography}\n')
+        labels = mb.build_citation_labels(bib)
+        self.assertEqual(labels, {'Bengio1994': '1', 'Simonyan2015': '2'})
+        self.assertEqual(mb.resolve_fragment_citations(
+            r'VGG \cite{Simonyan2015} x', labels)[0], 'VGG [2] x')
+        self.assertEqual(mb.resolve_fragment_citations(
+            r'\cite{Bengio1994,Simonyan2015}', labels)[0], '[1, 2]')
+
+
+class ColouredMarks(unittest.TestCase):
+    """ViT's Table 9 tags each VTAB task with a TikZ dot in its group colour."""
+
+    def test_a_tikz_dot_becomes_a_coloured_glyph(self):
+        import latex_tables as lt
+        out, n = lt.tikz_marks_to_glyphs(
+            r'& \rotatebox{90}{\raisebox{0.5pt}{\tikz\fill[natural] (0,0) '
+            r'circle (.5ex);} Caltech101}')
+        self.assertEqual(out, r'& \rotatebox{90}{\textcolor{natural}{●} Caltech101}')
+        self.assertEqual(n, 1)
+
+    def test_a_defined_colour_is_written_as_its_value(self):
+        import tempfile
+        import shutil
+        import latex_tables as lt
+        temp = tempfile.mkdtemp(prefix='tb-colour-')
+        try:
+            with open(os.path.join(temp, 'flat.tex'), 'w', encoding='utf-8') as fh:
+                fh.write('\\definecolor{natural}{rgb}{0.7137,0.3333,0.3333}\n'
+                         '\\definecolor{pale}{HTML}{ABCDEF}\n'
+                         '\\definecolor{mid}{gray}{0.5}\n')
+            colours = lt.defined_colours(temp)
+        finally:
+            shutil.rmtree(temp, ignore_errors=True)
+        self.assertEqual(colours, {'natural': '#b65555', 'pale': '#abcdef',
+                                   'mid': '#808080'})
+        self.assertEqual(lt.colours_by_value(
+            r'\textcolor{natural}{●} \textcolor{red}{x}', colours),
+            r'\textcolor{#b65555}{●} \textcolor{red}{x}')
+
+
+class ColumnRules(unittest.TestCase):
+    """pandoc drops every `|`; no table in a book had a vertical rule."""
+
+    def test_vit_grey_rules_are_soft(self):
+        import latex_tables as lt
+        spec = (r'p{10pt}p{1.6cm}!{\color{lightgray}\vline} CCCCCCC'
+                r'!{\color{lightgray}\vline}CCCC!{\color{lightgray}\vline}C')
+        self.assertEqual(lt.column_rules(spec),
+                         ({2: 'soft', 9: 'soft', 13: 'soft'}, 14))
+
+    def test_bars_and_repeats(self):
+        import latex_tables as lt
+        self.assertEqual(lt.column_rules('|l|*{3}{c|}'),
+                         ({0: 'dark', 1: 'dark', 2: 'dark', 3: 'dark', 4: 'dark'}, 4))
+
+    def test_cells_beside_a_rule_are_marked_across_a_span(self):
+        import latex_tables as lt
+        html = ('<table><tr><th>a</th><th colspan="2">b</th></tr>'
+                '<tr><td>1</td><td>2</td><td class="x">3</td></tr></table>')
+        out = lt.mark_column_rules(html, r'\begin{tabular}{l|c|c|}x\end{tabular}')
+        self.assertIn('<th colspan="2" class="vrule-left vrule-right">b</th>', out)
+        self.assertIn('<td class="vrule-left">2</td>', out)
+        self.assertIn('<td class="x vrule-left vrule-right">3</td>', out)
+
+    def test_no_rule_no_change(self):
+        import latex_tables as lt
+        html = '<table><tr><td>1</td></tr></table>'
+        self.assertEqual(lt.mark_column_rules(html, r'\begin{tabular}{l}1\end{tabular}'),
+                         html)
+
+
+class CellFootnotes(unittest.TestCase):
+    def test_a_tablefootnote_becomes_a_mark_and_a_note(self):
+        # PaLM's FLOP-count row lost its explanation.
+        tex = (r'Training FLOP Count\tablefootnote{This uses $2 \times 3$ '
+               r'per {token}.} & 37.4 \\ Other\footnote{Second.} & 1 \\')
+        body, notes = mb.footnotes_to_notes(tex)
+        self.assertEqual(body, r'Training FLOP Count\textsuperscript{a} & 37.4 '
+                               r'\\ Other\textsuperscript{b} & 1 \\')
+        self.assertEqual(notes, [r'\textsuperscript{a} This uses $2 \times 3$ '
+                                 r'per {token}.', r'\textsuperscript{b} Second.'])
+
+    def test_no_footnote_no_change(self):
+        self.assertEqual(mb.footnotes_to_notes('a & b'), ('a & b', []))
+
+
+class ClosingBreak(unittest.TestCase):
+    def test_a_break_after_the_last_rule_goes(self):
+        # U-Net: a blank row under its results table.
+        tex = 'a & 1 \\\\\n\\bottomrule\\\\[-0.8cm]\n  \\end{tabular}'
+        self.assertEqual(mb.drop_closing_break(tex),
+                         ('a & 1 \\\\\n\\bottomrule\n  \\end{tabular}', 1))
+
+    def test_a_break_between_rows_stays(self):
+        tex = 'a & 1 \\\\\n\\hline\nb & 2 \\\\\n\\end{tabular}'
+        self.assertEqual(mb.drop_closing_break(tex), (tex, 0))
 
 
 class TextMacro(unittest.TestCase):
@@ -191,6 +311,19 @@ class ColumnSpecsPandocCannotRead(unittest.TestCase):
     def test_array_package_cell_prefixes_go(self):
         self.assertEqual(mb._clean_colspec(r'>{\bfseries}l<{\quad}c'), 'lc')
 
+    def test_siunitx_columns_are_columns(self):
+        """PaLM's `ll SS|SSSS` came out `ll|`, and pandoc gave the table up."""
+        self.assertEqual(mb._clean_colspec('ll SS|SSSS'), 'llrr|rrrr')
+        self.assertEqual(mb._clean_colspec('lS[table-format=2.1]'), 'lr')
+
+    def test_a_repeated_group_counts_every_column(self):
+        self.assertEqual(mb._clean_colspec('l*{3}{c}r'), 'lcccr')
+        self.assertEqual(mb._clean_colspec('l|*{2}{c|}'), 'l|c|c|')
+
+    def test_a_papers_own_column_type_is_a_column(self):
+        """ViT declares `\\newcolumntype{C}`."""
+        self.assertEqual(mb._clean_colspec('p{10pt}CCC|L'), 'lccc|l')
+
     def test_tabularx_stretch_columns_read_left(self):
         self.assertEqual(mb._clean_colspec('lXX'), 'lll')
 
@@ -230,6 +363,21 @@ class ColumnSpecsPandocCannotRead(unittest.TestCase):
         got, n = mb.normalise_tabular_preambles(latex)
         self.assertEqual(n, 0)
         self.assertEqual(got, latex)
+
+
+
+@unittest.skipUnless(mb.resolve_pandoc(), 'needs pandoc')
+class DocxCaption(unittest.TestCase):
+    """23 of 25 corpus DOCX files printed `****표 32 (Table 32)** ...**`."""
+
+    def test_a_numbered_caption_is_bold_once(self):
+        md = ('\\begin{table}\\caption{\\textbf{표 1 (Table 1)} Results.}\n'
+              '\\begin{tabular}{cc}\na & b \\\\\n1 & 2 \\\\\n\\end{tabular}\n'
+              '\\end{table}\n')
+        out, ok, _bad = mb.expand_raw_latex_tables(md, output='markdown')
+        self.assertEqual(ok, 1)
+        self.assertIn('**표 1 (Table 1)** Results.', out)
+        self.assertNotIn('***', out)
 
 
 if __name__ == '__main__':

@@ -110,8 +110,538 @@ class FrontMatterTests(unittest.TestCase):
         self.assertEqual((out, n), ("plain tex", 0))
 
 
+class AlgorithmFigureTests(unittest.TestCase):
+    """2609.11801 and DDPM set two algorithms side by side in minipages inside
+    one figure. pandoc gave the figure the last caption inside it, and the
+    book printed "Inference" once more as a stray line under both."""
+
+    def alg(self, name):
+        return (BS + "begin{algorithm}[H]" + BS + "caption{" + name + "}\n"
+                + BS + "begin{algorithmic}[1]\n" + BS + "State x\n"
+                + BS + "end{algorithmic}\n" + BS + "end{algorithm}")
+
+    def test_a_figure_of_only_algorithms_becomes_the_algorithms(self):
+        tex = (BS + "begin{figure}[t!]\n" + BS + "begin{minipage}[t]{0.49" + BS
+               + "textwidth}\n" + BS + "algrenewcommand{" + BS
+               + "algorithmicindent}{0.5em}\n" + self.alg("Training") + "\n"
+               + BS + "end{minipage}%\n" + BS + "hfill\n" + BS
+               + "begin{minipage}[t]{0.49" + BS + "textwidth}\n"
+               + self.alg("Inference") + "\n" + BS + "end{minipage}\n"
+               + BS + "end{figure}")
+        out, n = arxiv_backend.unwrap_algorithm_figures(tex)
+        self.assertEqual(n, 1)
+        self.assertNotIn("figure", out)
+        self.assertNotIn("minipage", out)
+        self.assertEqual(out.count(BS + "begin{algorithm}"), 2)
+
+    def test_a_figure_with_its_own_caption_or_image_is_left_alone(self):
+        for extra in (BS + "caption{Both}", BS + "includegraphics{a.png}",
+                      "Some words."):
+            tex = (BS + "begin{figure}\n" + self.alg("A") + "\n" + extra + "\n"
+                   + BS + "end{figure}")
+            out, n = arxiv_backend.unwrap_algorithm_figures(tex)
+            self.assertEqual((out, n), (tex, 0), extra)
+
+
+class UnmarkedFootnoteTextTests(unittest.TestCase):
+    """pandoc drops a `\\footnotetext` that no `\\footnotemark` waits for. The
+    demo paper's "Equal advising" note under its title and a BERT note after a
+    table were both lost that way."""
+
+    def test_an_unmarked_note_stays_as_a_paragraph(self):
+        tex = (BS + "begingroup" + BS + "renewcommand{" + BS + "thefootnote}{}%\n"
+               + BS + "footnotetext{" + BS + "textsuperscript{$*$}Visiting." + BS
+               + "quad" + BS + "textsuperscript{" + BS + "dag}Equal advising.}%\n"
+               + BS + "endgroup")
+        out, n = arxiv_backend.keep_unmarked_footnotetext(tex)
+        self.assertEqual(n, 1)
+        self.assertNotIn("footnotetext", out)
+        self.assertIn("Visiting.", out)
+        self.assertIn("{†}Equal advising.", out)
+        self.assertNotIn(BS + "dag", out)
+        self.assertIn(BS + "endgroup", out)
+
+    def test_a_note_with_its_mark_is_left_to_pandoc(self):
+        tex = "Text." + BS + "footnotemark\n\n" + BS + "footnotetext{Paired.}"
+        self.assertEqual(arxiv_backend.keep_unmarked_footnotetext(tex), (tex, 0))
+
+    def test_a_commented_note_is_left_alone(self):
+        tex = "% " + BS + "footnotetext{Old.}\n"
+        self.assertEqual(arxiv_backend.keep_unmarked_footnotetext(tex), (tex, 0))
+
+
+class ListLabelTests(unittest.TestCase):
+    """pandoc ignores enumitem's `label=`; 2609.11801's Q1-Q3 printed 1-3."""
+
+    def test_a_worded_label_is_kept_with_its_own_bold(self):
+        tex = (BS + "begin{enumerate}[label={" + BS + "bf Q" + BS + "arabic*}.,"
+               "leftmargin=*]\n" + BS + "item First?\n" + BS + "vspace{-0.2em}\n"
+               + BS + "item Second?\n" + BS + "end{enumerate}")
+        out, n = arxiv_backend.relabel_enumerate(tex)
+        self.assertEqual(n, 1)
+        self.assertIn("{" + BS + "bf Q1}. First?", out)
+        self.assertIn("{" + BS + "bf Q2}. Second?", out)
+        self.assertNotIn("enumerate", out)
+        self.assertNotIn("vspace", out)
+
+    def test_letters_and_numerals_are_counted(self):
+        tex = (BS + "begin{enumerate}[label=(" + BS + "roman*)]\n" + BS + "item a\n"
+               + BS + "item b\n" + BS + "item c\n" + BS + "end{enumerate}")
+        out, _ = arxiv_backend.relabel_enumerate(tex)
+        self.assertIn("(iii) c", out)
+
+    def test_the_plain_label_and_nested_lists_are_left_to_pandoc(self):
+        for tex in (BS + "begin{enumerate}[label=" + BS + "arabic*.]\n" + BS
+                    + "item a\n" + BS + "end{enumerate}",
+                    BS + "begin{enumerate}[leftmargin=*]\n" + BS + "item a\n"
+                    + BS + "end{enumerate}",
+                    BS + "begin{enumerate}[label=(" + BS + "alph*)]\n" + BS
+                    + "item a\n" + BS + "begin{itemize}\n" + BS + "item b\n"
+                    + BS + "end{itemize}\n" + BS + "end{enumerate}"):
+            self.assertEqual(arxiv_backend.relabel_enumerate(tex), (tex, 0), tex)
+
+
+class AbstractCommandTests(unittest.TestCase):
+    r"""Some classes take the abstract as `\abstract{...}` and print it from
+    `\maketitle` (muxlab.cls; A&A's aa.cls with traditabstract). pandoc reads
+    no class, so the text was lost: the demo book of 2609.11801 went from the
+    authors straight to Figure 1, and Planck 2015 XIII lost its abstract the
+    same way."""
+
+    PREAMBLE = (BS + "documentclass{muxlab}\n"
+                + BS + "abstract{Humans and " + BS + "textbf{machines} think.%\n}\n"
+                + BS + "begin{document}\n" + BS + "maketitle\n"
+                + BS + "section{Introduction}\nText.\n" + BS + "end{document}\n")
+
+    def test_a_preamble_abstract_lands_right_after_maketitle(self):
+        out, n = arxiv_backend.sectionize_front_matter(self.PREAMBLE)
+        self.assertEqual(n, 1)
+        title = out.index(BS + "maketitle")
+        section = out.index(BS + "section*{Abstract}")
+        self.assertLess(title, section)
+        self.assertLess(section, out.index(BS + "section{Introduction}"))
+        self.assertIn("Humans and " + BS + "textbf{machines} think.", out)
+        self.assertLess(out.index(BS + "begin{document}"), out.index("Humans"))
+
+    def test_an_abstract_in_the_body_stays_where_it_is(self):
+        tex = (BS + "begin{document}\n" + BS + "abstract{Body abstract.}\n"
+               + BS + "maketitle\n")
+        out, n = arxiv_backend.sectionize_front_matter(tex)
+        self.assertEqual(n, 1)
+        self.assertIn(BS + "section*{Abstract}\nBody abstract.\n", out)
+        self.assertNotIn(BS + "abstract{", out)
+
+    def test_a_definition_is_not_an_abstract(self):
+        for definition in (BS + "newcommand" + BS + "abstract{x}",
+                           BS + "renewcommand{" + BS + "abstract}[1]{y}",
+                           "% " + BS + "abstract{commented out}"):
+            tex = definition + "\n" + BS + "begin{document}\n" + BS + "maketitle\n"
+            out, n = arxiv_backend.sectionize_front_matter(tex)
+            self.assertEqual((out, n), (tex, 0), definition)
+
+    def test_an_abstract_environment_wins(self):
+        """A paper with both keeps the environment and gets one Abstract."""
+        tex = (BS + "abstract{command}\n" + BS + "begin{document}\n"
+               + BS + "begin{abstract}env" + BS + "end{abstract}\n")
+        out, _ = arxiv_backend.sectionize_front_matter(tex)
+        self.assertEqual(out.count(BS + "section*{Abstract}"), 1)
+        self.assertIn("env", out)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class NociteTests(unittest.TestCase):
+    """ViT cites Touvron et al. only in Table 2's caption; a table passes
+    through as raw LaTeX, citeproc never saw it, and the list lacked it."""
+
+    def test_every_cited_key_is_declared_before_the_end(self):
+        tex = ('\\begin{document}Body \\cite{a, b}.\n'
+               '\\begin{table*}\\caption{From \\citep[see][]{t}.}\\end{table*}\n'
+               '% \\cite{commented}\n\\end{document}')
+        out = arxiv_backend.nocite_every_cited_key(tex)
+        self.assertIn('\\nocite{a,b,t}\n\\end{document}', out)
+        self.assertNotIn('commented}', out.split('\\nocite')[1])
+
+    def test_no_citation_no_change(self):
+        tex = '\\begin{document}Plain.\\end{document}'
+        self.assertEqual(arxiv_backend.nocite_every_cited_key(tex), tex)
+
+
+class AddmarginTests(unittest.TestCase):
+    """PaLM's worked examples sit in scrextend's `addmargin`."""
+
+    def test_addmargin_becomes_quote(self):
+        out = arxiv_backend.sanitize_tex(
+            '\\begin{addmargin}[2em]{1em}\nInput (0-shot)\n\\end{addmargin}')
+        self.assertIn('\\begin{quote}\nInput (0-shot)\n\\end{quote}', out)
+
+
+class AlignmentEnvironmentTests(unittest.TestCase):
+    """higgs_atlas's author list sits in `flushleft`, which pandoc keeps raw
+    under +raw_tex and the HTML writer then drops."""
+
+    def test_flushleft_and_flushright_are_unwrapped(self):
+        out = arxiv_backend.sanitize_tex(
+            '\\begin{flushleft}\n{\\Large The ATLAS Collaboration}\n'
+            'G.~Aad$^{\\rm 48}$,\n\\end{flushleft}\n'
+            '\\begin{flushright}Right\\end{flushright}')
+        self.assertNotIn('flushleft', out)
+        self.assertNotIn('flushright', out)
+        self.assertIn('G.~Aad', out)
+        self.assertIn('Right', out)
+
+    def test_labelcref_becomes_cref(self):
+        out = arxiv_backend.sanitize_tex(
+            'the variational bound~\\labelcref{eq:vb} can be')
+        self.assertIn('\\cref{eq:vb}', out)
+        self.assertNotIn('labelcref', out)
+
+    def test_elsarticle_frontmatter_is_unwrapped(self):
+        out = arxiv_backend.sanitize_tex(
+            '\\begin{frontmatter}\n\\title{T}\n\\section*{Abstract}\nA search.'
+            '\n\\end{frontmatter}')
+        self.assertNotIn('frontmatter', out)
+        self.assertIn('\\section*{Abstract}\nA search.', out)
+
+
+class ToggleTests(unittest.TestCase):
+    """DDPM picks every figure file with etoolbox's \\iftoggle."""
+
+    TEX = ('\\newtoggle{hqfigures}\n% \\toggletrue{hqfigures}\n'
+           '\\togglefalse{hqfigures}  % low quality\n\\begin{document}\n'
+           '\\includegraphics{\\iftoggle{hqfigures}{hq/a.pdf}{images/a.jpg}}\n'
+           '\\nottoggle{hqfigures}{small}{large}\n'
+           '\\iftoggle{unknown}{x}{y}\n')
+
+    def test_the_toggle_as_set_decides(self):
+        out, n = arxiv_backend.resolve_toggles(self.TEX)
+        self.assertIn('\\includegraphics{images/a.jpg}', out)
+        self.assertIn('\nsmall\n', out)
+        self.assertEqual(n, 2)
+
+    def test_an_undeclared_toggle_is_left(self):
+        out, _n = arxiv_backend.resolve_toggles(self.TEX)
+        self.assertIn('\\iftoggle{unknown}{x}{y}', out)
+
+    def test_a_later_setting_wins(self):
+        out, _n = arxiv_backend.resolve_toggles(
+            self.TEX.replace('\\begin{document}', '\\toggletrue{hqfigures}\n'
+                             '\\begin{document}'))
+        self.assertIn('\\includegraphics{hq/a.pdf}', out)
+
+
+class TextSuperscriptTests(unittest.TestCase):
+    """higgs_atlas: 3,023 `$^{\\rm 48}$` marks made one 730 KB paragraph of
+    MathML that Calibre could not split; the EPUB was never made."""
+
+    def test_upright_marks_become_text(self):
+        out, n = arxiv_backend.text_superscripts(
+            'G.~Aad$^{\\rm 48}$, A.~B$^{\\rm 164a,164b}$$^{,a}$, '
+            'C$^{\\mathrm{1,2}}$')
+        self.assertEqual(out, 'G.~Aad\\textsuperscript{48}, '
+                              'A.~B\\textsuperscript{164a,164b}$^{,a}$, '
+                              'C\\textsuperscript{1,2}')
+        self.assertEqual(n, 3)
+
+    def test_formulas_stay_formulas(self):
+        for tex in ('m$^{2}$', '$x^{\\rm T}$', '$^{\\rm T}A$', '$^{\\rm max}_i$'):
+            self.assertEqual(arxiv_backend.text_superscripts(tex), (tex, 0), tex)
+
+
+class TildeTests(unittest.TestCase):
+    r"""Sentence-BERT's "(\texttildelow 65 hours)" printed as "( hours)":
+    pandoc kept the unknown command and the number after it as raw LaTeX."""
+
+    def test_texttildelow_becomes_a_command_pandoc_reads(self):
+        out = arxiv_backend.sanitize_tex(r"about (\texttildelow 65 hours) and "
+                                         r"\texttildelow{}5 s")
+        self.assertIn(r"(\textasciitilde{}65 hours)", out)
+        self.assertIn(r"\textasciitilde{}5 s", out)
+        self.assertNotIn('texttildelow', out)
+
+
+class PercentInAUrl(unittest.TestCase):
+    """planck's acknowledgement links `planck%2dcollaboration`; pandoc read
+    the `%` as a comment and every footnote definition after it was lost."""
+
+    def test_the_percent_is_escaped_in_the_url_only(self):
+        tex = ('\\href{http://e.int/planck%2dc}{\\texttt{x}} 50\\% and '
+               '\\url{a%20b} % a comment {\n')
+        out, n = arxiv_backend.escape_url_percents(tex)
+        self.assertEqual(n, 2)
+        self.assertIn('\\href{http://e.int/planck\\%2dc}{\\texttt{x}}', out)
+        self.assertIn('\\url{a\\%20b}', out)
+        self.assertIn('50\\% and', out)
+        self.assertIn(' % a comment {', out)
+
+
+class CaptionofMinipages(unittest.TestCase):
+    """gpt3's Figure H.2 is a `\\captionof{figure}` minipage beside H.3's
+    `\\caption` one; refused, H.2's caption was not in the book."""
+
+    def test_a_captionof_figure_minipage_splits_too(self):
+        tex = ('\\begin{figure}\\begin{minipage}{.33\\textwidth}'
+               '\\includegraphics{a}\\captionof{figure}{SAT.}\\label{h2}'
+               '\\end{minipage}\\hfill\\begin{minipage}{.6\\textwidth}'
+               '\\includegraphics{b}\\caption{Winograd.}\\end{minipage}'
+               '\\end{figure}')
+        out, n = arxiv_backend.split_captioned_minipages(tex)
+        self.assertEqual(n, 1)
+        self.assertIn('\\caption{SAT.}', out)
+        self.assertEqual(out.count('\\begin{figure}'), 2)
+
+    def test_a_captionof_table_is_left(self):
+        tex = ('\\begin{figure}\\begin{minipage}{.5\\textwidth}'
+               '\\captionof{table}{T.}\\begin{tabular}{c}x\\end{tabular}'
+               '\\end{minipage}\\begin{minipage}{.5\\textwidth}'
+               '\\includegraphics{b}\\caption{F.}\\end{minipage}\\end{figure}')
+        self.assertEqual(arxiv_backend.split_captioned_minipages(tex), (tex, 0))
+
+
+class FormulasBackToBack(unittest.TestCase):
+    r"""planck's `{$\rm{\Lambda CDM}$}$+A_{\rm L}$` reached the markdown as
+    `$..$$..$`; every `$$` pattern read the middle as a display opening."""
+
+    def test_two_become_one(self):
+        out, n = arxiv_backend.join_adjacent_inline_math(
+            r'the $\rm{\Lambda CDM}$$+A_{\rm L}$ model')
+        self.assertEqual(out, r'the ${\rm{\Lambda CDM}}{+A_{\rm L}}$ model')
+        self.assertEqual(n, 1)
+
+    def test_a_display_is_left(self):
+        text = 'text $a$ and\n$$x = y$$\nmore $b$.'
+        self.assertEqual(arxiv_backend.join_adjacent_inline_math(text), (text, 0))
+
+    def test_a_display_right_after_a_formula_is_left(self):
+        text = 'see $a$$$x$$ end'
+        self.assertEqual(arxiv_backend.join_adjacent_inline_math(text), (text, 0))
+
+    def test_a_code_span_does_not_throw_the_count(self):
+        # AlphaQ: a code span mid-paragraph, then `$b$ as $$\begin{equation}`.
+        text = ('variance of `PL_Alpha_Hill` here. At bit-width $b$ as '
+                '$$\\begin{equation}x\\end{equation}$$ and $c$.')
+        self.assertEqual(arxiv_backend.join_adjacent_inline_math(text), (text, 0))
+        out, n = arxiv_backend.join_adjacent_inline_math(
+            'see `code` then $a$$b$ end')
+        self.assertEqual((out, n), ('see `code` then ${a}{b}$ end', 1))
+
+    def test_code_and_escaped_dollars_are_left(self):
+        text = 'cost \\$5 and `$a$$b$` here'
+        self.assertEqual(arxiv_backend.join_adjacent_inline_math(text), (text, 0))
+
+
+class ArgumentCountInsideTheName(unittest.TestCase):
+    r"""planck: `\providecommand{\arxivlink[1]}{...}` stopped pandoc at
+    "unexpected [". LaTeX reads it as `\providecommand{\arxivlink}[1]`."""
+
+    def test_the_count_moves_out_of_the_braces(self):
+        out = arxiv_backend.sanitize_tex(
+            r"\providecommand{\arxivlink[1]}{\href{http://arxiv.org/abs/#1}{#1}}"
+            "\n" r"\newcommand*{ \x [2] }{#1#2}")
+        self.assertIn(r"\providecommand{\arxivlink}[1]{\href", out)
+        self.assertIn(r"\newcommand*{\x}[2]{#1#2}", out)
+
+
+class PickBblTests(unittest.TestCase):
+    r"""LaTeX reads `\jobname.bbl`; bert ships `lumiere.bbl` beside
+    `main.bbl`, and an os.walk took whichever came first."""
+
+    def tree(self, *names):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        for name in names:
+            Path(root, name).write_text(name, encoding='utf-8')
+        return root
+
+    def test_the_one_named_after_the_main_file_wins(self):
+        root = self.tree('lumiere.bbl', 'main.bbl', 'zz.bbl')
+        got = arxiv_backend.pick_bbl(root, str(Path(root, 'main.tex')))
+        self.assertEqual(Path(got).name, 'main.bbl')
+
+    def test_a_single_bbl_is_used_whatever_its_name(self):
+        root = self.tree('paper459.bbl')
+        got = arxiv_backend.pick_bbl(root, str(Path(root, 'main.tex')))
+        self.assertEqual(Path(got).name, 'paper459.bbl')
+
+    def test_the_citation_map_reads_that_file_alone(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        item = BS + 'bibitem[%s(2020)]{k}'
+        Path(root, 'main.bbl').write_text(item % 'Right', encoding='utf-8')
+        Path(root, 'aaa.bbl').write_text(item % 'Wrong', encoding='utf-8')
+        mapping = arxiv_backend.build_citation_map(
+            root, str(Path(root, 'main.tex')))
+        self.assertEqual(mapping, {'k': 'Right 2020'})
+
+
+class LlncsTheoremTests(unittest.TestCase):
+    r"""llncs defines lemma, theorem, remark... in the class; AdamX never
+    declares them, pandoc kept them as raw LaTeX and the build refused."""
+
+    DOC = ('\\documentclass[runningheads]{llncs}\n\\newtheorem{assumption}{Assumption}\n'
+           '\\begin{document}\n\\begin{lemma}A\\end{lemma}\\begin{remark}B\\end{remark}\n'
+           '\\begin{credits}\\subsubsection{\\ackname} Thanks.\\end{credits}\n'
+           '\\end{document}')
+
+    def test_the_used_ones_are_declared_with_their_own_counters(self):
+        out, n = arxiv_backend.declare_class_theorems(self.DOC)
+        self.assertEqual(n, 2)
+        self.assertIn('\\newtheorem{lemma}{Lemma}', out)
+        self.assertIn('\\newtheorem{remark}{Remark}', out)
+        self.assertNotIn('{theorem}{Theorem}', out)
+        self.assertNotIn('newtheorem{assumption}{Assumption}\n\\newtheorem', out)
+
+    def test_credits_lose_their_wrapper(self):
+        out, _n = arxiv_backend.declare_class_theorems(self.DOC)
+        self.assertNotIn('credits', out)
+        self.assertIn('\\subsubsection{Acknowledgements} Thanks.', out)
+
+    def test_a_redefinition_of_ackname_is_left_a_definition(self):
+        doc = self.DOC.replace(
+            '\\begin{document}',
+            '\\renewcommand{\\ackname}{Thanks}\n\\begin{document}')
+        out, _n = arxiv_backend.declare_class_theorems(doc)
+        self.assertIn('\\renewcommand{\\ackname}{Thanks}', out)
+        self.assertIn('\\subsubsection{Acknowledgements}', out)
+
+    def test_envcountsame_shares_the_theorem_counter(self):
+        doc = self.DOC.replace('[runningheads]', '[envcountsame]')
+        out, _n = arxiv_backend.declare_class_theorems(doc)
+        self.assertIn('\\newtheorem{lemma}[theorem]{Lemma}', out)
+        self.assertIn('\\newtheorem{theorem}{Theorem}', out)
+
+    def test_another_class_is_left_alone(self):
+        doc = self.DOC.replace('{llncs}', '{article}')
+        self.assertEqual(arxiv_backend.declare_class_theorems(doc), (doc, 0))
+
+
+class SubfigureCaptionTests(unittest.TestCase):
+    r"""pandoc writes a subfigure's caption as a plain paragraph, which was
+    taken for the figure's caption: VAE's figure 4 printed panel (b)'s label
+    as its caption and the real one as body text."""
+
+    def test_each_subfigure_caption_becomes_a_bold_paragraph(self):
+        tex = ("\\begin{figure}\\begin{subfigure}[t]{0.3\\textwidth}"
+               "\\includegraphics{a}\n\\caption{Learned Frey Face manifold}"
+               "\\end{subfigure}\\caption{Visualisations.}\\end{figure}")
+        out, n = arxiv_backend.bold_subfigure_captions(tex)
+        self.assertEqual(n, 1)
+        self.assertIn('\\par\\textbf{Learned Frey Face manifold}', out)
+        self.assertIn('\\caption{Visualisations.}', out)
+
+    def test_a_caption_outside_a_subfigure_is_left_alone(self):
+        tex = "\\begin{figure}\\includegraphics{a}\\caption{X}\\end{figure}"
+        self.assertEqual(arxiv_backend.bold_subfigure_captions(tex), (tex, 0))
+
+
+class ManualEquationTagTests(unittest.TestCase):
+    r"""VAE numbers `align*` rows by hand with
+    `\newcommand{\eqnr}{\addtocounter{equation}{1}\tag{\theequation}}`. The
+    book counted 2 equations of the paper's 24, and printed 22 as raw TeX."""
+
+    DEF = '\\newcommand{\\eqnr}{\\addtocounter{equation}{1}\\tag{\\theequation}}\n'
+
+    def test_the_tagged_row_keeps_its_number_and_the_rest_take_none(self):
+        tex = self.DEF + ('\\begin{align*}\na &= b \\\\\nc &= d\n'
+                          '\\eqnr\\label{eq:x}\\end{align*}')
+        out, n = arxiv_backend.number_manually_tagged_rows(tex)
+        self.assertEqual(n, 1)
+        self.assertIn('\\begin{align}', out)
+        self.assertIn('a &= b \\nonumber', out)
+        self.assertIn('c &= d\n\\label{eq:x}\\end{align}', out)
+        self.assertNotIn('\\eqnr\\label', out)
+
+    def test_the_literal_idiom_without_a_macro(self):
+        tex = ('\\begin{equation*}x = 1 \\addtocounter{equation}{1}'
+               '\\tag{\\theequation}\\end{equation*}')
+        out, n = arxiv_backend.number_manually_tagged_rows(tex)
+        self.assertEqual((out, n), ('\\begin{equation}x = 1 \\end{equation}', 1))
+
+    def test_a_starred_display_with_no_tag_is_left_alone(self):
+        tex = self.DEF + '\\begin{align*}a &= b\\end{align*}'
+        self.assertEqual(arxiv_backend.number_manually_tagged_rows(tex), (tex, 0))
+
+
+class CaptionedMinipageTests(unittest.TestCase):
+    r"""ViT's figures 3 and 4 are two captioned minipages in one figure;
+    pandoc kept only the second caption and printed both images as one."""
+
+    FIG = ("\\begin{figure}\n"
+           "\\begin{minipage}[t]{0.47\\textwidth}\\centering\n"
+           "\\includegraphics{a}\n\\caption{First.}\\label{fig:a}\n"
+           "\\end{minipage}\\;\\;\n"
+           "\\begin{minipage}[t]{0.47\\textwidth}\\centering\n"
+           "\\includegraphics{b}\n\\caption{Second.}\\label{fig:b}\n"
+           "\\end{minipage}\n\\vspace{-3mm}\n\\end{figure}")
+
+    def test_each_captioned_minipage_becomes_a_figure(self):
+        out, n = arxiv_backend.split_captioned_minipages(self.FIG)
+        self.assertEqual(n, 1)
+        self.assertEqual(out.count('\\begin{figure}'), 2)
+        first, second = out.split('\\end{figure}')[:2]
+        self.assertIn('\\includegraphics{a}', first)
+        self.assertIn('First.', first)
+        self.assertIn('\\includegraphics{b}', second)
+        self.assertNotIn('\\;', out)
+
+    def test_panels_under_one_float_caption_stay_one_figure(self):
+        tex = ("\\begin{figure}\\begin{minipage}{.5\\textwidth}\\includegraphics{a}"
+               "\\end{minipage}\\begin{minipage}{.5\\textwidth}\\includegraphics{b}"
+               "\\end{minipage}\\caption{Both.}\\end{figure}")
+        self.assertEqual(arxiv_backend.split_captioned_minipages(tex), (tex, 0))
+
+
+class GraphicsTabularTests(unittest.TestCase):
+    r"""ViT centres its model diagram in a one-cell tabular; pandoc made the
+    figure a table and its caption an unnumbered paragraph."""
+
+    def test_a_tabular_holding_only_a_graphic_is_unwrapped(self):
+        tex = ("\\begin{figure}[h]\n\\begin{center}\n\\begin{tabular}{c}\n"
+               "\\includegraphics[width=.83\\textwidth]{images/model.pdf}\n"
+               "\\end{tabular}\n\\end{center}\n\\caption{Model.}\n\\end{figure}")
+        out, n = arxiv_backend.unwrap_graphics_tabulars(tex)
+        self.assertEqual(n, 1)
+        self.assertNotIn('tabular', out)
+        self.assertIn('\\includegraphics[width=.83\\textwidth]{images/model.pdf}', out)
+        self.assertIn('\\caption{Model.}', out)
+
+    def test_a_grid_of_graphics_is_unwrapped_to_its_panels(self):
+        tex = ("\\begin{figure}\\begin{tabular}{cc}\\includegraphics{a} & "
+               "\\includegraphics{b} \\\\ \\includegraphics{c} & \\includegraphics{d}"
+               "\\end{tabular}\\caption{Grid.}\\end{figure}")
+        out, n = arxiv_backend.unwrap_graphics_tabulars(tex)
+        self.assertEqual(n, 1)
+        self.assertEqual(out.count('\\includegraphics'), 4)
+
+    def test_a_tabular_with_labels_is_a_real_table(self):
+        tex = ("\\begin{figure}\\begin{tabular}{cc}Input & Output \\\\ "
+               "\\includegraphics{a} & \\includegraphics{b}\\end{tabular}"
+               "\\caption{Pairs.}\\end{figure}")
+        self.assertEqual(arxiv_backend.unwrap_graphics_tabulars(tex), (tex, 0))
+
+    def test_a_tabular_outside_a_figure_is_left_alone(self):
+        tex = "\\begin{tabular}{c}\\includegraphics{a}\\end{tabular}"
+        self.assertEqual(arxiv_backend.unwrap_graphics_tabulars(tex), (tex, 0))
+
+
+class RaisedGraphicTests(unittest.TestCase):
+    r"""ViT's figure 7 sets two of its three panels as
+    `\raisebox{-0.15in}{\includegraphics..}`; pandoc kept the box as raw
+    LaTeX and those two panels never became images."""
+
+    def test_a_raised_graphic_is_unwrapped(self):
+        text = (r"\raisebox{-0.15in}{\includegraphics[height=1.5in]{a.pdf}}"
+                r" \hfill \raisebox{1pt}[0pt][0pt]{\includegraphics{b.pdf}}")
+        out, n = arxiv_backend.unwrap_raised_graphics(text)
+        self.assertEqual(n, 2)
+        self.assertEqual(out, r"\includegraphics[height=1.5in]{a.pdf}"
+                              r" \hfill \includegraphics{b.pdf}")
+
+    def test_a_raised_symbol_is_left_alone(self):
+        text = r"& \raisebox{0.5pt}{\tikz\fill[natural] (0,0) circle (.5ex);} DTD"
+        self.assertEqual(arxiv_backend.unwrap_raised_graphics(text), (text, 0))
 
 
 class ResizeboxTests(unittest.TestCase):
@@ -205,6 +735,17 @@ class FigureSurvivalTests(unittest.TestCase):
         out, n = arxiv_backend.unwrap_subfloat(tex)
         self.assertEqual(n, 2)
         self.assertIn(NL + NL, out)
+
+    def test_the_subfigure_package_command_too(self):
+        # higgs_atlas's Figure 5; the subcaption environment is left to pandoc.
+        tex = (BS + "subfigure[]{" + BS + "includegraphics{a.eps} }" + NL
+               + BS + "subfigure[]{" + BS + "includegraphics{b.eps}}" + NL
+               + BS + "begin{subfigure}{0.5" + BS + "linewidth}y"
+               + BS + "end{subfigure}")
+        out, n = arxiv_backend.unwrap_subfloat(tex)
+        self.assertEqual(n, 2)
+        self.assertNotIn(BS + "subfigure[", out)
+        self.assertIn(BS + "begin{subfigure}", out)
 
     def test_sidecap_float_becomes_a_figure(self):
         tex = (BS + "begin{SCfigure}[50][t]" + NL
@@ -495,6 +1036,14 @@ class TableRuleTests(unittest.TestCase):
         out, kept = arxiv_backend.normalize_table_rules(tex)
         self.assertEqual(kept, 1)
         self.assertNotIn("cline", out)
+
+    def test_a_trim_with_widths_is_read(self):
+        # PaLM: "(l 3pt r 3pt ) 2-3" printed in a header cell.
+        tex = self.tab("& A & B" + BS + BS + NL + BS + "cmidrule(l{3pt}r{3pt}){2-3}"
+                       + NL + "x & 1 & 2" + BS + BS)
+        out, _kept = arxiv_backend.normalize_table_rules(tex)
+        self.assertNotIn("3pt", out)
+        self.assertNotIn("2-3", out)
 
     def test_text_outside_a_tabular_is_untouched(self):
         tex = "prose " + BS + "cmidrule(lr){1-2} more prose"

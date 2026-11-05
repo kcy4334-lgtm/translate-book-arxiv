@@ -143,8 +143,65 @@ def extract_caption(tex):
     return ' '.join(caption.split()), label
 
 
+_TEXT_STYLE_RE = re.compile(
+    r'\\(textbf|textit|emph|texttt|textrm|textsf|textup|textnormal|textmd)\s*\{')
+_STYLE_MARK = {'textbf': '**', 'textit': '*', 'emph': '*', 'texttt': '`'}
+
+
+def _text_markup(text):
+    r"""`\textbf{if}` outside math as `**if**`, and its kin likewise.
+
+    A statement goes into the markdown as written, and pandoc drops an inline
+    LaTeX command it meets there from the HTML altogether: 2609.11801 writes
+    `\State \textbf{if} $\hat q>1/2$ \textbf{then break}` and
+    `\State \textbf{return} $\hat D$`, and its book printed the condition
+    with no `if`, no `then break` and a bare `D̂` with no `return`. Math is
+    left alone; inside `$...$` the commands are pandoc's to read.
+    """
+    out, i = [], 0
+    while i < len(text):
+        if text[i] == '\\' and i + 1 < len(text) and text[i + 1] == '$':
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        if text[i] == '$':
+            close = i + 1
+            while close < len(text) and not (text[close] == '$'
+                                             and text[close - 1] != '\\'):
+                close += 1
+            # No space just inside the dollars. LaTeX does not care; the
+            # markdown reader does, and a `$` with a space before it does not
+            # close: VAE writes `$\bX^M \gets $ Random minibatch`, and the
+            # math ran on into the words until the next dollar.
+            inner = text[i + 1:close]
+            out.append('$%s$' % inner.strip() if close < len(text) and inner.strip()
+                       else text[i:close + 1])
+            i = close + 1
+            continue
+        m = _TEXT_STYLE_RE.match(text, i)
+        if m:
+            end = _matching_brace(text, m.end() - 1)
+            inner = _text_markup(text[m.end():end - 1]).strip()
+            mark = _STYLE_MARK.get(m.group(1), '')
+            if mark == '`':                # a code span prints `\_` as is
+                inner = re.sub(r'\\([_%&#$])', r'\1', inner)
+            out.append('%s%s%s' % (mark, inner, mark) if inner else '')
+            i = end
+            continue
+        if text[i] == '\\' and i + 1 < len(text) and text[i + 1] == '~':
+            out.append(text[i:i + 2])      # `\~` is an accent, not a space
+            i += 2
+            continue
+        # LaTeX's tie is a space that does not break. Outside math nothing
+        # else reads it: VAE's "section~2.3" and "Adagrad~[3]" printed it.
+        out.append(' ' if text[i] == '~' else text[i])
+        i += 1
+    return ''.join(out)
+
+
 def _clean_argument(text):
     r"""Tidy one statement's text: `\TO` is a word here, not a math arrow."""
+    text = _text_markup(text)
     text = re.sub(r'\\(?:TO|To)(?![A-Za-z])', ' **to** ', text)
     text = re.sub(r'\\(?:DO|Do)(?![A-Za-z])', ' ', text)
     text = re.sub(r'\\(?:THEN|Then)(?![A-Za-z])', ' ', text)
@@ -197,6 +254,16 @@ def parse_body(tex):
             offset = len(rest) - len(stripped)
             end = _matching_brace(rest, offset)
             argument, rest = rest[offset + 1:end - 1], rest[end:]
+            # `\Function{name}{params}` prints `name(params)`. Taking only the
+            # name left `{$[z(t), a(t)], t, θ$}` in Neural ODE's book, braces
+            # and all.
+            more = rest.lstrip()
+            if key in ('function', 'procedure') and more.startswith('{'):
+                offset = len(rest) - len(more)
+                end = _matching_brace(rest, offset)
+                argument = '%s(%s)' % (argument.strip(),
+                                       rest[offset + 1:end - 1].strip())
+                rest = rest[end:]
         rest, notes = _pull_comments(rest)
         argument, more = _pull_comments(argument)
         notes.extend(more)
@@ -222,7 +289,8 @@ def parse_body(tex):
             template = _RENDER[key]
             line = template % text if '%s' in template else template
             if tail:
-                line = '%s %s' % (line, tail)
+                gap = '' if tail[0] in ':;,.' else ' '
+                line = '%s%s%s' % (line, gap, tail)
         else:
             line = text
         if key in _OPENS:
@@ -246,7 +314,7 @@ def algorithm_to_markdown(tex, number, lang='en'):
 
     head = '**%s %d.**' % (labels['algorithm'], number)
     if caption:
-        head = '%s %s' % (head, caption)
+        head = '%s %s' % (head, ' '.join(_text_markup(caption).split()))
     if label:
         head = '%s {#%s}' % (head, label)
     out = [head, '']
@@ -342,6 +410,10 @@ def _plain_runs(candidate):
     for piece in re.split(r'\$[^$]*\$|\\\(.*?\\\)'
                           r'|\\cite[a-zA-Z]*\s*(?:\[[^\]]*\])*\s*\{[^{}]*\}'
                           r'|\\(?:ref|autoref|eqref)\s*\{[^{}]*\}', text):
+        # A spacing command prints a space, not its punctuation: planck's
+        # `$217$\,GHz` gave the phrase `,GHz and different ...`, and the
+        # table it came from, rendered and present, was reported lost.
+        piece = re.sub(r'\\[,;:!> ]', ' ', piece)
         piece = re.sub(r'\\[A-Za-z]+\*?', ' ', piece)
         # Quote marks go too: a caption writes them as ``...'' and the page
         # renders “...”, so a fingerprint carrying one can never match the
@@ -431,6 +503,10 @@ def _visible_text(html_text):
     # side only moved the mismatch instead of fixing it: the check went on
     # reporting a caption printed in plain sight.
     text = re.sub(r'[`\'"‘’“”]', ' ', text)
+    # And the dashes: the source writes `--` and `---`, the page prints – and
+    # —. 2609.11716's caption says "model--dataset settings", and its table,
+    # rendered and present, was reported lost and the build refused.
+    text = text.replace('—', '---').replace('–', '--')
     text = text.replace('&nbsp;', ' ').replace(' ', ' ')
     return ' '.join(text.split())
 

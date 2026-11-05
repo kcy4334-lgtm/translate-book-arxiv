@@ -19,6 +19,9 @@ import re
 from manifest import create_manifest, file_hash, load_manifest
 import arxiv_backend
 import backends
+# One finder for both callers: the copy that lived here had to be kept in
+# step with it by hand.
+from calibre_html_publish import find_calibre_convert
 import math_guard
 # The calibrated answer to "what does a citation look like".
 # One copy, so the splitter and the checker cannot drift apart.
@@ -31,48 +34,6 @@ for _stream in (sys.stdout, sys.stderr):
         _stream.reconfigure(encoding='utf-8', errors='replace')
     except (AttributeError, ValueError, OSError):
         pass
-
-# [] = unresolved, [None] = definitively absent
-_CALIBRE_CACHE = []
-
-
-def find_calibre_convert():
-    """Find ebook-convert command from Calibre installation.
-
-    The Windows installer does not add Calibre to PATH, so the standard install
-    locations must be probed explicitly. Result is cached.
-    """
-    if _CALIBRE_CACHE:
-        return _CALIBRE_CACHE[0]
-
-    exe = 'ebook-convert.exe' if os.name == 'nt' else 'ebook-convert'
-    possible_paths = [
-        shutil.which('ebook-convert'),
-        os.environ.get('CALIBRE_EBOOK_CONVERT'),
-        r"C:\Program Files\Calibre2\ebook-convert.exe",
-        r"C:\Program Files (x86)\Calibre2\ebook-convert.exe",
-        os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Programs', 'Calibre2', exe),
-        "/Applications/calibre.app/Contents/MacOS/ebook-convert",
-        "/usr/bin/ebook-convert",
-        "/usr/local/bin/ebook-convert",
-        "/opt/homebrew/bin/ebook-convert",
-        "ebook-convert"  # If in PATH
-    ]
-
-    for path in [p for p in possible_paths if p]:
-        try:
-            result = subprocess.run([path, "--version"], capture_output=True, text=True,
-                                    encoding='utf-8', errors='replace', timeout=15)
-            if result.returncode == 0:
-                print(f"Found Calibre ebook-convert: {path}")
-                _CALIBRE_CACHE.append(path)
-                return path
-        except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
-            continue
-
-    _CALIBRE_CACHE.append(None)
-    return None
-
 
 def convert_to_htmlz(input_file, htmlz_file, calibre_path):
     """Convert input file to HTMLZ using Calibre"""
@@ -1292,6 +1253,7 @@ def segment_blocks_by_bibliography(blocks):
     flush()
     return segments
 
+
 def split_markdown_structured(md_file, temp_dir, target_size=6000, math_guard_on=True):
     """Split markdown into structural chunks.
 
@@ -1634,7 +1596,8 @@ def main():
                 ok = True
             else:
                 ok, metadata = arxiv_backend.build(
-                    input_file, temp_dir, arxiv_id, allow_network=args.allow_network
+                    input_file, temp_dir, arxiv_id, allow_network=args.allow_network,
+                    lang=args.olang
                 )
 
             if ok:
@@ -1682,24 +1645,7 @@ def main():
         if os.path.exists(input_html_path):
             print(f"Skipping HTMLZ conversion - input.html already exists")
 
-            metadata = {}
-            config_file = os.path.join(temp_dir, "config.txt")
-            if os.path.exists(config_file):
-                try:
-                    with open(config_file, 'r', encoding='utf-8') as f:
-                        for line in f:
-                            if '=' in line:
-                                key, value = line.strip().split('=', 1)
-                                if key == 'original_title':
-                                    metadata['title'] = value
-                                elif key == 'creator':
-                                    metadata['creator'] = value
-                                elif key == 'publisher':
-                                    metadata['publisher'] = value
-                                elif key == 'source_language':
-                                    metadata['language'] = value
-                except Exception as e:
-                    print(f"Warning: Could not read metadata from config: {e}")
+            metadata = _metadata_from_config(temp_dir)
 
             input_md = os.path.join(temp_dir, "input.md")
             _abort_on_strip_cache_conflict(

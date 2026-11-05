@@ -267,8 +267,6 @@ _BIB_LINE_RE = re.compile(
 
 # Referenced by _is_reference_line above, which is defined earlier in the
 # file and resolves the name when it runs, not when it is defined.
-_BIB_MARKER_RE = re.compile(
-    r'\\begin\{thebibliography\}|\\bibitem|\\printbibliography|\\bibliography\{')
 _REFERENCE_HEADING_RE = re.compile(
     r'^#{1,6}\s*(?:\d+\.?\s*)?(?:References?|Bibliography|\uCC38\uACE0\s*'
     r'\uBB38\uD5CC|\u53C2\u8003\u6587\u732E|\u53C2\u8003\u6587\u737B)\s*$',
@@ -361,56 +359,15 @@ def _verbatim_by_instruction(temp_dir, text):
     return text
 
 
-def _reference_cut(text):
-    """Where the bibliography starts, or len(text) when there is none.
-
-    Three signals, because papers do not agree on how to mark it. A heading
-    finds the markdown form; \bibitem finds the raw-LaTeX form, which has no
-    heading at all; and counting citation-shaped lines finds the case the
-    other two miss -- a chunk that is nothing but entries, its heading having
-    landed in the chunk before it.
-    """
-    cuts = []
-    match = _REFERENCE_HEADING_RE.search(text)
-    if match:
-        cuts.append(match.start())
-    match = _BIB_MARKER_RE.search(text)
-    if match:
-        cuts.append(text.rfind('\n', 0, match.start()) + 1)
-
-    # A dense run of citation-shaped lines, taken from the first line of the
-    # run rather than from wherever the density happens to be measured.
-    lines = text.split('\n')
-    offsets, at = [], 0
-    for line in lines:
-        offsets.append(at)
-        at += len(line) + 1
-    shaped = [bool(line.strip()) and bool(_BIB_LINE_RE.search(line))
-              for line in lines]
-    filled = [i for i, line in enumerate(lines) if line.strip()]
-    for pos, i in enumerate(filled):
-        rest = filled[pos:]
-        if len(rest) < 6:
-            break
-        # The cut has to land ON a citation line. Without this the scan
-        # measures density from line 0 and a chunk of prose followed by a
-        # long reference list reads as all-references from its first word --
-        # which exempted a whole "Limitation" section from the language
-        # checks (KNOWLEDGE K74).
-        if not shaped[i]:
-            continue
-        if sum(1 for j in rest if shaped[j]) >= len(rest) * 0.75:
-            cuts.append(offsets[i])
-            break
-    return min(cuts) if cuts else len(text)
-
-
 def is_all_references(text):
     """Is this chunk nothing but the reference list?
 
     Then returning it unchanged is the correct answer, not a failure. Asked
     as a fraction of the lines rather than as a position, because a position
-    has to be guessed and a fraction can be counted.
+    has to be guessed and a fraction can be counted: the position this
+    replaced landed on line 0 of a chunk of prose followed by a long list,
+    and exempted AlphaQ's whole "Limitation" section from the language
+    checks (KNOWHOW H16).
     """
     lines = [line for line in text.split('\n') if line.strip()]
     if not lines:
@@ -474,6 +431,15 @@ def check_images(source, output):
 
 
 _NAME_TOKEN_RE = re.compile(r'\b[A-Z][A-Za-zÀ-ɏ.\'-]*')
+# A whole name, joining words: `University of Amsterdam`, `Technische
+# Universität Darmstadt`, `Ludwig van Beethoven`. Taken token by token, the
+# `of` was left behind as an English word, and an affiliation line counted
+# as untranslated prose.
+_NAME_PARTICLES = (r'(?:of|the|and|for|at|in|de|du|des|di|da|del|della|dos'
+                   r'|das|von|van|der|den|la|le|zu|y|e|et|für|und)')
+_NAME_RUN_RE = re.compile(
+    r"\b[A-Z][A-Za-zÀ-ɏ.'&-]*(?:\s+(?:%s\s+)*[A-Z][A-Za-zÀ-ɏ.'&-]*)*"
+    % _NAME_PARTICLES)
 
 
 def _drop_carried_names(body, source):
@@ -489,7 +455,17 @@ def _drop_carried_names(body, source):
     Untranslated PROSE is not protected by this. It is lower-case, so it stays
     in the denominator and the ratio still collapses, and long runs of it are
     `untranslated_block`'s job anyway.
+
+    Whole names first, joining words included (`_NAME_RUN_RE`), then single
+    capitalised tokens as before.
     """
+    flat = ' '.join((source or '').split())
+
+    def run(m):
+        name = ' '.join(m.group(0).split())
+        return '' if ' ' in name and name in flat else m.group(0)
+
+    body = _NAME_RUN_RE.sub(run, body)
     return _NAME_TOKEN_RE.sub(
         lambda m: '' if m.group(0) in source else m.group(0), body)
 
@@ -597,13 +573,15 @@ def is_contact_line(line):
                                                for p in parts)
 
 
-def check_untranslated_blocks(output, lang, min_words=14):
+def check_untranslated_blocks(output, lang, min_words=14, source=None):
     """A paragraph of source-language prose that never reached a translator.
 
     Bounded hard on purpose. Model names, benchmark names and citation keys
     are Latin by right, and the reference list is Latin by decision, so this
     looks only for long runs of ORDINARY WORDS in a line carrying no target
-    script at all.
+    script at all. With `source`, names the source spells the same way
+    (`_drop_carried_names`) are not counted: an affiliation line of seven
+    institutions kept in English, as the brief asks, failed 2609.11801.
     """
     ranges = _SCRIPT_RANGES.get(lang)
     if not ranges:
@@ -617,7 +595,8 @@ def check_untranslated_blocks(output, lang, min_words=14):
             continue
         if is_contact_line(line):
             continue
-        words = _LATIN_WORD_RE.findall(line)
+        counted = _drop_carried_names(line, source) if source else line
+        words = _LATIN_WORD_RE.findall(counted)
         if len(words) >= min_words:
             findings.append({
                 'check': 'untranslated_block',
@@ -1144,7 +1123,7 @@ def verify_chunk(temp_dir, chunk_name, lang):
     findings += check_placeholders(source, output, spans)
     findings += check_images(source, output)
     findings += check_translated(source, output, lang)
-    findings += check_untranslated_blocks(output, lang)
+    findings += check_untranslated_blocks(output, lang, source=source)
     findings += check_commentary(output)
     findings += check_fences(source, output)
     findings += check_structure(source, output)

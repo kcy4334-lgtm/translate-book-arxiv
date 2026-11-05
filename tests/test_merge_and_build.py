@@ -867,6 +867,20 @@ class PrintTocTests(unittest.TestCase):
         self.assertEqual(len(found), n)
         self.assertEqual(sorted(int(x) for x in found), list(range(n)))
 
+    def test_a_formula_keeps_its_mathml(self):
+        # VAE's appendix B listed its formula with every subscript on the line.
+        html = ('<html><body><h1 id="b">B <math><semantics><msub><mi>q</mi>'
+                '<mi>ϕ</mi></msub><annotation encoding="application/x-tex">'
+                'q_\\phi</annotation></semantics></math>의 해'
+                '<a href="#fn1" class="footnote-ref" id="fnref1"><sup>1</sup></a>'
+                '</h1></body></html>')
+        out, _ = merge_and_build.build_print_toc(html, "C")
+        nav = out[out.index("<nav"):out.index("</nav>")]
+        self.assertIn('<msub><mi>q</mi><mi>ϕ</mi></msub>', nav)
+        self.assertNotIn('q_\\phi', nav)
+        self.assertNotIn('fnref1', nav)
+        self.assertEqual(nav.count('<a '), 1)
+
     def test_no_headings_means_no_toc(self):
         out, n = merge_and_build.build_print_toc("<html><body><p>x</p></body></html>", "C")
         self.assertEqual(n, 0)
@@ -1545,6 +1559,14 @@ class SectionNumberingTests(unittest.TestCase):
         self.assertIn("# 서론 (Introduction)", out)
         self.assertNotIn("1. 서론", out)
 
+    def test_the_blank_line_under_a_heading_survives(self):
+        """`\\s*$` ate it, and ViT's reference list then went out with no
+        heading: 감사의 글 sitting on its paragraph read as the list's own."""
+        self._with_prefixes(["", "1.", "2.", "2.1.", "2.1.1.", "2.2."])
+        out, _stats = merge_and_build.number_sections(self.MD, self._dir())
+        self.assertIn("# 1. 서론 (Introduction)" + NL + NL + "본문", out)
+        self.assertEqual(out.count(NL), self.MD.count(NL))
+
     def test_normalises_headings_before_matching(self):
         fold = merge_and_build._normalize_heading
         self.assertEqual(fold("2.1.1. PARAMETERIZATION per Tile"),
@@ -1951,6 +1973,42 @@ class EmptyCodeSpanTests(unittest.TestCase):
         self.assertEqual(self.clean(text), text)
 
 
+@unittest.skipUnless(merge_and_build.BS4_AVAILABLE, "bs4 not installed")
+class WebTocTextTests(unittest.TestCase):
+    """The sidebar entry is the heading as a reader sees it.
+
+    The bs4 path read headings with `get_text()`, which takes a formula's TeX
+    annotation along with its glyphs, so VAE's appendix entry printed the
+    formula and then its source. The print TOC and the regex path already
+    left the annotation out.
+    """
+
+    def toc(self, body):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "book.html")
+            Path(path).write_text(
+                '<html><body><div class="toc-content"></div>\n%s\n'
+                '</body></html>' % body, encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()):
+                merge_and_build.insert_toc_with_bs4(path)
+            html = Path(path).read_text(encoding="utf-8")
+        return re.search(r'class="toc-content">(.*?)</div>', html, re.S).group(1)
+
+    def test_a_formula_in_a_heading_lists_without_its_source(self):
+        toc = self.toc(
+            '<h2>B <math><semantics><mi>γ</mi>'
+            '<annotation encoding="application/x-tex">\\gamma</annotation>'
+            '</semantics></math>의 해</h2>')
+        # The MathML stays, so subscripts render; the TeX source does not.
+        self.assertIn('<mi>γ</mi>', toc)
+        self.assertIn('의 해', toc)
+        self.assertNotIn('\\gamma', toc)
+
+    def test_markup_characters_in_a_title_stay_text(self):
+        toc = self.toc('<h2>a &lt;b&gt; &amp; c</h2>')
+        self.assertIn('a &lt;b&gt; &amp; c', toc)
+
+
 class WebTocAnchorTests(unittest.TestCase):
     """The floating TOC in book.html linked to #heading-1, #heading-2 … and
     none of those anchors existed: the code built `<h2>text</h2>` and
@@ -2123,6 +2181,25 @@ class TableHeaderPromotionTests(unittest.TestCase):
         latex = self.tab(BS + "toprule" + NL + "G & G & G" + BS + BS + NL
                          + "A & B & C" + BS + BS + NL + BS + "midrule" + NL
                          + "1 & 2 & 3" + BS + BS)
+        self.assertEqual(merge_and_build.header_row_count(latex), 2)
+
+    def test_a_line_break_inside_a_cell_is_not_a_row(self):
+        # PaLM's translation table: `\makecell[c]{Prior \\SOTA}` in the
+        # second header row made Word repeat nine rows.
+        latex = self.tab(BS + "toprule" + NL + "& 0-shot & 1-shot" + BS + BS + NL
+                         + "Src & " + BS + "makecell[c]{Prior " + BS + BS
+                         + "SOTA} & " + BS + "makecell[c]{PaLM " + BS + BS
+                         + "540B}" + BS + BS + NL + BS + "midrule" + NL
+                         + "en & 1 & 2" + BS + BS)
+        self.assertEqual(merge_and_build.header_row_count(latex), 2)
+
+    def test_an_escaped_percent_in_a_header_is_not_a_comment(self):
+        # 2609.11801's Table 7 heads a column `accuracy (\%)`. Read as a
+        # comment, the rest of that line went with it, the `\\` ending the
+        # row too, and the table had no header at all.
+        latex = self.tab(BS + "toprule" + NL + "& acc (" + BS + "%) & n"
+                         + BS + BS + NL + "& a & b" + BS + BS + NL
+                         + BS + "midrule" + NL + "x & 1 & 2" + BS + BS)
         self.assertEqual(merge_and_build.header_row_count(latex), 2)
 
     def test_no_midrule_means_no_header(self):

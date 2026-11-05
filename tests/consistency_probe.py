@@ -306,6 +306,12 @@ def check_glosses(text):
         if is_citation(english) or '$' in english:
             # `평균 제로샷 정확도(Avg. $\uparrow$)` is a column label, not a gloss.
             continue
+        if _RAW_REF_RE.fullmatch(english):
+            # `디노이징 목적 함수(eq:flow_loss)` is a reference the build turns
+            # into "식 (2)", not an English gloss. Read as one, 2609.11801 was
+            # failed for three collisions on every run, `eq:flow_loss` among
+            # them as one English with three Korean renderings.
+            continue
         # Keep the original casing for ko_to_en: the acronym test below needs
         # it (PTQ is an acronym, ptq is not). Fold case only when grouping the
         # other way, where Block and block are one word.
@@ -484,10 +490,27 @@ def check_broken_math(html):
     return blank, len(re.findall(r'<merror\b', html))
 
 
+def _kept_in_english(temp_dir):
+    """Glossary terms whose rendering is the English itself: names."""
+    kept = set()
+    path = os.path.join(temp_dir, 'glossary.json')
+    if os.path.isfile(path):
+        try:
+            with io.open(path, encoding='utf-8') as handle:
+                for entry in json.load(handle).get('terms', []):
+                    source = (entry.get('source') or '').strip()
+                    if source and source == (entry.get('target') or '').strip():
+                        kept.add(source.lower())
+        except (ValueError, OSError):
+            pass
+    return kept
+
+
 def check_chunks(temp_dir, lang):
     """Each translated chunk against its untouched English source."""
     problems = []
     bulk = []
+    kept = _kept_in_english(temp_dir)
     for src_path in sorted(glob.glob(os.path.join(temp_dir, 'chunk*.md'))):
         name = os.path.basename(src_path)
         if name.startswith('output_'):
@@ -512,8 +535,12 @@ def check_chunks(temp_dir, lang):
         # A single-token heading is a name the paper itself uses -- AlphaQ,
         # SINQ -- and translating it would be wrong. Only a multi-word English
         # heading is a heading the translator skipped.
+        # The same holds for a longer name the glossary keeps in English:
+        # ViT's "Vision Transformer (ViT)" is the model, and was failed.
         english = [t for _h, t in out_h
-                   if ' ' in t.strip() and not in_target_script(t, lang)]
+                   if ' ' in t.strip() and not in_target_script(t, lang)
+                   and re.sub(r'\s*\([^()]*\)', '', t).strip().lower()
+                   not in kept]
         if english:
             problems.append('%s: heading not translated %s' % (name, english[:3]))
 
@@ -667,6 +694,14 @@ def probe(temp_dir, lang='ko', strict=False):
         fails.append('%d reference label(s) printed twice' % len(doubled))
 
     gloss_problems = check_glosses(merged or visible_text(html))
+    # A repeated gloss is a fault of the page, and the build removes repeats
+    # after the merge ("First-use glosses: N repeat(s) removed"). Counted in
+    # output.md, 2609.11801 failed for three terms glossed six, five and
+    # four times there and once each in the book.
+    if merged:
+        on_page = set(check_glosses(visible_text(html)))
+        gloss_problems = [p for p in gloss_problems
+                          if not p.startswith('glossed ') or p in on_page]
     print('glossing collisions  : %d' % len(gloss_problems))
     for line in gloss_problems[:6]:
         print('   ' + line)

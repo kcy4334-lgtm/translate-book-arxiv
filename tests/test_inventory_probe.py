@@ -90,6 +90,11 @@ class BothDirections(unittest.TestCase):
     def test_silent_when_the_page_has_everything(self):
         self.assertEqual(self.run_probe(COMPLETE), 0)
 
+    def test_a_reference_heading_with_its_original_title_counts(self):
+        """ViT writes `\\section*{References}`: "참고문헌 (References)"."""
+        self.assertEqual(self.run_probe(COMPLETE.replace(
+            '<h1>참고문헌</h1>', '<h1>참고문헌 (References)</h1>')), 0)
+
     def test_speaks_up_when_the_reference_list_is_gone(self):
         self.assertEqual(
             self.run_probe(COMPLETE.replace('<h1>참고문헌</h1><p>D. Knuth.</p>',
@@ -110,6 +115,13 @@ class BothDirections(unittest.TestCase):
         more = COMPLETE.replace('<figure><img src="a.png"></figure>',
                                 '<figure><img src="a.png"></figure>' * 3)
         self.assertEqual(self.run_probe(more), 0)
+
+
+class TheListEndsAtTheNextSection(unittest.TestCase):
+    def test_appendix_paragraphs_are_not_entries(self):
+        html = ('<h1>참고문헌</h1><p>A.</p><p>B.</p>'
+                '<h1>A Appendix</h1><p>Not an entry.</p>')
+        self.assertEqual(ip.page_inventory(html, 'ko')['bibliography entries'], 2)
 
 
 if __name__ == '__main__':

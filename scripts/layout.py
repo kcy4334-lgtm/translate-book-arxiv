@@ -69,6 +69,7 @@ LANG_CONFIG = {
         'theorem_words': ('定理', '引理', '推论', '命题', '定义', '注', '例',
                           '事实', '观察', '猜想', '断言'),
         'ref_formats': {'section': '第{number}{label}'},
+        'ref_words': (),
         'particle_agreement': False,
         'references_label': '参考文献',
         'toc_label': '目录',
@@ -89,6 +90,7 @@ LANG_CONFIG = {
                           'Corollary', 'Definition', 'Theorem', 'Example',
                           'Lemma', 'Remark', 'Claim', 'Fact'),
         'ref_formats': {},
+        'ref_words': (),
         'particle_agreement': False,
         'references_label': 'References',
         'toc_label': 'Contents',
@@ -126,6 +128,7 @@ LANG_CONFIG = {
         'theorem_words': ('定理', '補題', '系', '命題', '定義', '注意', '例',
                           '事実', '観察', '予想', '主張'),
         'ref_formats': {'section': '第{number}{label}'},
+        'ref_words': (),
         'particle_agreement': False,
         'references_label': '参考文献',
         'toc_label': '目次',
@@ -133,13 +136,19 @@ LANG_CONFIG = {
     },
     'ko': {
         'lang_attr': 'ko',
-        'font_family': "'Noto Serif', 'HCR Batang', '함초롬바탕', Batang, serif",
-        'font_family_ebook': '"Noto Serif", "HCR Batang", "함초롬바탕", "Batang", serif',
+        'font_family': "'Noto Serif', 'HCR Batang', '함초롬바탕', Batang, "
+                       "NanumMyeongjo, '나눔명조', serif",
+        'font_family_ebook': '"Noto Serif", "HCR Batang", "함초롬바탕", "Batang", '
+                             '"NanumMyeongjo", "나눔명조", serif',
         'figure_label': '그림',
         'table_label': '표',
         'equation_label': '식',
         'section_label': '절',
         'ref_formats': {'section': '{number}{label}'},
+        # Words a translator writes in front of a reference that are not
+        # the label this prints: SBERT read "섹션 3절" when 섹션 stood
+        # before (sec_x). Absorbed with the placeholder, like the label.
+        'ref_words': ('섹션',),
         # Korean chooses a particle by the sound of the syllable before it, so
         # substituting a number into a finished sentence can leave the wrong
         # one standing: "그림 1를" instead of "그림 1을".
@@ -152,8 +161,11 @@ LANG_CONFIG = {
         # apart -- only the translator knows this particular number is a
         # Lemma. Without the list, resolving "보조정리 (Rudelson)" appends the
         # generic word and prints "보조정리 정리 28".
+        # 가정 too: AdamX cites `Assumption~\ref{ass:bounded}`, and without
+        # it the page read "가정 정리 1".
         'theorem_words': ('보조정리', '따름정리', '정리', '명제', '정의',
-                          '비고', '예제', '예', '사실', '관찰', '추측', '주장'),
+                          '비고', '예제', '예', '사실', '관찰', '추측', '주장',
+                          '가정', '공리', '성질', '조건', '문제', '참고', '주의'),
         'references_label': '참고문헌',
         'toc_label': '목차',
         'pdf_font': 'HCR Batang',
@@ -173,6 +185,7 @@ LANG_CONFIG = {
                           'Corollaire', 'Définition', 'Théorème', 'Exemple',
                           'Lemme', 'Remarque', 'Fait'),
         'ref_formats': {},
+        'ref_words': (),
         'particle_agreement': False,
         'references_label': 'Références',
         'toc_label': 'Table des matières',
@@ -193,6 +206,7 @@ LANG_CONFIG = {
                           'Korollar', 'Definition', 'Beispiel', 'Bemerkung',
                           'Lemma', 'Folgerung', 'Satz', 'Fakt'),
         'ref_formats': {},
+        'ref_words': (),
         'particle_agreement': False,
         'references_label': 'Literatur',
         'toc_label': 'Inhaltsverzeichnis',
@@ -213,6 +227,7 @@ LANG_CONFIG = {
                           'Corolario', 'Definición', 'Teorema', 'Ejemplo',
                           'Lema', 'Nota', 'Hecho'),
         'ref_formats': {},
+        'ref_words': (),
         'particle_agreement': False,
         'references_label': 'Referencias',
         'toc_label': 'Índice',
@@ -236,6 +251,7 @@ DEFAULT_LANG_CONFIG = {
                       'Definition', 'Theorem', 'Example', 'Lemma', 'Remark',
                       'Claim', 'Fact'),
     'ref_formats': {},
+    'ref_words': (),
     'references_label': 'References',
     'font_family': "Georgia, 'Times New Roman', Times, serif",
     'font_family_ebook': 'Georgia, "Times New Roman", Times, serif',
@@ -245,6 +261,26 @@ DEFAULT_LANG_CONFIG = {
 
 # Private alias kept so merge_and_build.py can re-export the old name.
 _DEFAULT_LANG_CONFIG = DEFAULT_LANG_CONFIG
+
+# The faces the stacks above and in template_ebook.html name for Korean and
+# for formulas, each with a piece of the font file's name, so doctor.py checks
+# the faces a build will actually use. It used to check Noto Serif KR and
+# Noto Serif CJK, which no stack names, and passed a Linux machine whose only
+# Korean faces were those: Noto Serif CJK is CFF, Chromium writes CFF as Type3,
+# and that machine's book carried 601 Type3 font objects on 14 of its 16 pages.
+# Measured on Ubuntu 20.04 with AdamX: NanumMyeongjo and NanumGothic took it
+# to 0. The formulas fell to FreeSerif, which has no MATH table, and the
+# equation fit found no number to fit in all 20; DejaVu Math TeX Gyre, from
+# the same distribution, fitted them. Only static TrueType faces belong here.
+KOREAN_SERIF_FACES = (('HCR Batang', 'hanbatang'), ('Batang', 'batang.ttc'),
+                      ('NanumMyeongjo', 'nanummyeongjo'))
+KOREAN_SANS_FACES = (('Malgun Gothic', 'malgun'), ('Hancom Gothic', 'hancom gothic'),
+                     ('NanumGothic', 'nanumgothic'))
+# STIX Two Math and Latin Modern Math stay in the stacks, after these, but
+# not here: both ship as CFF .otf, and printed alone each came out as Type3.
+MATH_FACES = (('Cambria Math', 'cambria'),
+              ('DejaVu Math TeX Gyre', 'dejavumathtexgyre'),
+              ('Noto Sans Math', 'notosansmath'))
 
 
 def get_lang_config(lang_code):

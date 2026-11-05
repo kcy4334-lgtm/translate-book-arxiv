@@ -317,6 +317,12 @@
         .title-page .byline { font-size: 1rem; line-height: 1.7;
                               text-align: center;
                               margin: 0 auto 0.6rem; max-width: 34rem; }
+        .title-page-affiliations { font-size: 0.92rem; line-height: 1.6;
+                                   color: #2d3748; text-align: center;
+                                   margin: 0 auto 0.6rem; max-width: 34rem; }
+        .title-page-notes { font-size: 0.85rem; line-height: 1.5;
+                            color: #4a5568; text-align: center;
+                            margin: 0 auto 0.6rem; max-width: 34rem; }
         .title-page-source { font-size: 0.9rem; color: #4a5568; margin: 0; }
 
         /* --- math (pandoc --mathml), figures, tables --------------------- */
@@ -408,9 +414,24 @@
 
         thead th { border-bottom: 1px solid #4a5568; }
         thead th[colspan]:not(:empty) { border-bottom: 1px solid #4a5568; }
+        /* Inset at both ends like the print sheet's, so two groups side by
+           side do not read as one. A reader without the support keeps the
+           full-width border above. */
+        @supports (background-size: calc(100% - 1em) 1px) {
+            thead th[colspan]:not(:empty) {
+                border-bottom: 0;
+                background: linear-gradient(#4a5568, #4a5568) center bottom /
+                            calc(100% - 1em) 1px no-repeat;
+            }
+        }
         thead tr:not(:last-child) th:not([colspan]) { border-bottom: 0; }
         tbody tr.rule-above > * { border-top: 1px solid #4a5568; }
         tbody tr.rule-above-soft > * { border-top: 1px solid #cbd5e0; }
+        /* The column spec's `|` and `!{\color{lightgray}\vline}`. */
+        td.vrule-left, th.vrule-left { border-left: 1px solid #4a5568; }
+        td.vrule-left-soft, th.vrule-left-soft { border-left: 1px solid #cbd5e0; }
+        td.vrule-right, th.vrule-right { border-right: 1px solid #4a5568; }
+        td.vrule-right-soft, th.vrule-right-soft { border-right: 1px solid #cbd5e0; }
         /* The band the paper puts behind its OWN results. Unlike the group
            rules above, here the fill IS the meaning -- `\rowcolor` is how a
            results table says which lines are the authors' -- so it is a
@@ -442,16 +463,18 @@
                 --p-serif: 'Noto Serif', Georgia, 'Times New Roman', serif;
                 --p-sans:  'Noto Sans', 'Segoe UI', Arial, sans-serif;
                 --p-mono:  Consolas, 'Cascadia Mono', 'Courier New', monospace;
-                --p-math:  'Cambria Math', 'STIX Two Math', 'Latin Modern Math', math, serif;
+                --p-math:  'Cambria Math', 'DejaVu Math TeX Gyre', 'Noto Sans Math', 'STIX Two Math', 'Latin Modern Math', math, serif;
             }
             /* HCR Batang, not Noto Serif KR: Chromium cannot subset-embed a
                variable font and falls back to one Type3 object per glyph
-               (measured 258KB/page vs 33KB). See layout.py. */
+               (measured 258KB/page vs 33KB). NanumMyeongjo is the Linux one
+               (fonts-nanum); Noto Serif CJK is CFF, which prints as Type3
+               too. See layout.py. */
             html:lang(ko) {
-                --p-serif: 'Noto Serif', 'HCR Batang', '함초롬바탕', Batang, serif;
-                --p-sans:  'Noto Sans', 'Malgun Gothic', 'Hancom Gothic', sans-serif;
+                --p-serif: 'Noto Serif', 'HCR Batang', '함초롬바탕', Batang, NanumMyeongjo, '나눔명조', serif;
+                --p-sans:  'Noto Sans', 'Malgun Gothic', 'Hancom Gothic', NanumGothic, '나눔고딕', sans-serif;
                 --p-mono:  Consolas, 'Cascadia Mono', 'D2Coding', DotumChe, monospace;
-                --p-math:  'Cambria Math', 'STIX Two Math', math, 'Noto Serif', 'HCR Batang', serif;
+                --p-math:  'Cambria Math', 'DejaVu Math TeX Gyre', 'Noto Sans Math', 'STIX Two Math', math, 'Noto Serif', 'HCR Batang', NanumMyeongjo, serif;
             }
             /* BIZ UDMincho is the portable one: static, TrueType outlines,
                and it embeds cleanly. Without it this list held only faces
@@ -611,6 +634,16 @@
                 font-size: 11pt; line-height: 1.75; margin: 0 auto 10pt;
                 max-width: 130mm; text-indent: 0; text-align: center;
             }
+            .title-page-affiliations {
+                font-size: 10pt; line-height: 1.6; color: #222;
+                margin: 0 auto 8pt; max-width: 140mm;
+                text-indent: 0; text-align: center;
+            }
+            .title-page-notes {
+                font-size: 9pt; line-height: 1.5; color: #333;
+                margin: 0 auto 8pt; max-width: 140mm;
+                text-indent: 0; text-align: center;
+            }
             .title-page-source {
                 font-size: 10pt; color: #333; margin: 0;
                 text-indent: 0; text-align: center;
@@ -725,6 +758,12 @@
                and bit budget stayed behind. Honoured while the group fits;
                a group taller than the page splits regardless. */
             tbody.rowgroup { break-inside: avoid; page-break-inside: avoid; }
+            /* A table short enough to fit on a page stays on one, as a
+               float does in the paper. On the table this cannot be said
+               (see above); on its body it can, and a body taller than a page
+               still splits row by row. 2609.11801's six-row Table 3 left two
+               rows and a repeated header on the next page. */
+            tbody { break-inside: avoid; page-break-inside: avoid; }
             /* The note under a table defines the marks its rows carry, so
                it has to stay with the table it belongs to. */
             .table-notes {
@@ -751,14 +790,30 @@
             table.cols-many th, table.cols-many td { padding: 2pt 3pt; }
             /* Measurements and short numeric cells should never split. */
             table.cols-many td, table.cols-wide td { white-space: nowrap; }
-            thead th { border-bottom: 0.5pt solid #000; font-weight: 700; }
+            /* Header cells print at the body weight, as booktabs tables do in
+               the papers. A header the paper sets in bold carries its own
+               \textbf, which arrives as a strong element and stays bold;
+               making every header cell bold printed 2609.11801's "Method
+               # Params  Sudoku-Extreme" heavier than the original does. No
+               tag names in this comment: the format probe reads the page's
+               source and took one written here for a table. */
+            th { font-weight: 400; }
+            thead th { border-bottom: 0.5pt solid #000; }
             /* A spanning header cell is a column GROUP -- "Qwen3-1.7B" over
                three columns. The source underlines it with \cmidrule, which
                pandoc cannot carry, so without this the reader cannot tell
                which three of nine numeric columns belong to which model.
                A row of empty spacer cells must not draw one. */
+            /* Drawn short at both ends, as `\cmidrule(lr)` trims it by
+               half an em. A border runs the cell's full width, so two groups
+               side by side met in one unbroken line: 2609.11801's
+               "N-Queens | Graph Coloring" and the four sizes under them read
+               as one span. A background line can be inset; a border cannot. */
             thead th[colspan]:not(:empty) {
-                border-bottom: 0.5pt solid #000;
+                border-bottom: 0;
+                background: linear-gradient(#000, #000) center bottom /
+                            calc(100% - 1em) 0.5pt no-repeat;
+                -webkit-print-color-adjust: exact; print-color-adjust: exact;
             }
             /* Header decks above the last one carry the group rule only. */
             thead tr:not(:last-child) th:not([colspan]) { border-bottom: 0; }
@@ -841,6 +896,20 @@
             .figuregroup > figure img {
                 width: 100%; height: auto; max-height: 150mm;
             }
+            /* A panel's other images: their caption is a held space, and
+               its letter prints under the panel's last image. */
+            .figuregroup figure:has(> img.panel-more) > figcaption {
+                display: none;
+            }
+            /* One subfigure's images, stacked in one column of the group. */
+            .figuregroup > .panelstack {
+                flex: 1 1 0; min-width: 0; margin: 4pt 0;
+                display: flex; flex-direction: column; justify-content: flex-end;
+            }
+            .panelstack > figure { margin: 2pt 0; }
+            .panelstack > figure img {
+                width: 100%; height: auto; max-height: 150mm;
+            }
             .figuregroup > p {
                 flex: 1 0 100%; order: 99;
                 margin: 4pt 0 0; text-indent: 0; text-align: left;
@@ -858,6 +927,20 @@
                marker; on paper it is a bare ↩︎ printed after the last word
                of every footnote. */
             a.footnote-back { display: none; }
+            /* A footnote set under the paragraph that cites it
+               (--reference-location=block): small, under a short rule, and
+               kept with that paragraph where the page allows. */
+            aside.footnotes {
+                font-size: 8.5pt; line-height: 1.45; color: #333;
+                margin: 4pt 0 10pt;
+                break-before: avoid; page-break-before: avoid;
+            }
+            aside.footnotes::before {
+                content: ""; display: block; width: 25%; margin: 0 0 4pt;
+                border-top: 0.5pt solid #999;
+            }
+            aside.footnotes ol { margin: 0; padding-left: 1.6em; }
+            aside.footnotes li p { margin: 0 0 2pt; text-indent: 0; }
             /* The `\thanks` block: submission dates, affiliations, funding,
                DOI. It is a page-1 footnote in the original and reads as one
                here — small, set off by a rule, no body indent. */

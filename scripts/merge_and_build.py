@@ -22,6 +22,7 @@ from pathlib import Path
 import json
 
 import algorithm_float
+import arxiv_backend
 import glossary
 import math_guard
 import layout
@@ -53,14 +54,17 @@ from numbering import (
     _FIG_IMAGE_RE, _NUMBERED_MATH_ENVS, _PANEL_WIDTH, _PANEL_WIDTH_MANY,
     _counter_label, _graphic_stem, _label_token_re, _numbers_for_block,
     _spacing_only_prefix, _xref_regex, apply_graphics_trim,
+    badge_stranded_captions,
     build_bibitem_numbers, build_float_numbers, build_label_index,
     build_label_numbers, build_subfigure_letters, counter_events,
-    drop_doubled_labels, equation_numbers, figures_with_captions,
+    drop_doubled_labels, equation_numbers, equation_units,
+    figures_with_captions,
     fix_particles, flat_equation_numbers, float_units, format_figure_blocks,
     read_class_conventions, read_counter_parents, read_fixed_counter_prefix,
     read_float_units, read_theorem_environments, read_theorem_parents,
     resolve_bare_float_labels, resolve_references,
-    resolve_unprefixed_references, roman_numeral, tag_equations_for_markdown,
+    resolve_unprefixed_references, roman_numeral, tag_equation_rows,
+    tag_equations_for_markdown,
     tag_equations_in_html, template_affixes, unwrap_prose_environments,
 )
 from latex_cleanup import (
@@ -68,8 +72,10 @@ from latex_cleanup import (
     _math_extended_match, _normalize_heading, _prefix_fits_level, _source_pdf,
     _texmath_reads, clean_heading_title, drop_directive_spans,
     drop_index_terms, enough_located, expand_math_macros, locatable_headings,
+    drop_math_colour,
     normalize_latex_leftovers, normalize_math_commands, number_sections,
-    number_theorem_statements, prefixes_from_lines, read_math_macros,
+    cited_titles, number_theorem_statements, prefixes_from_lines,
+    read_math_macros,
     read_pdf_section_prefixes, read_tex_headings, rescue_orphan_footnotes,
     resolve_math_references, rewrite_sideset, rewrite_subcaptions,
     rewrite_text_fonts_in_math, split_nested_math_text, theorem_declarations,
@@ -80,8 +86,11 @@ from latex_tables import (
     _extract_caption, _is_markdown_table, _latex_fragment_to_markdown,
     _widen_to_float, body_rule_rows, build_citation_labels,
     build_citation_labels_from_bib, check_badge_placement,
-    count_raw_latex_tables, expand_raw_latex_tables, find_raw_latex_tables,
+    count_raw_latex_tables, drop_closing_break, expand_raw_latex_tables,
+    footnotes_to_notes,
+    find_raw_latex_tables,
     fragment_reference_numbers, grid_tables_to_pipe, header_row_count,
+    resolve_float_links,
     labelled_group_starts, mark_body_rules, mark_shaded_rows,
     markdown_table_captions, normalise_tabular_preambles,
     number_table_captions, promote_header_rows, read_one_argument_macros,
@@ -647,8 +656,12 @@ _THEBIB_RE = re.compile(
 # citeproc renders "Surname, First, and Other. 2024. “Title.” *Venue* 1: 2-3."
 # strip_pandoc_divs has already removed the ::: {#refs} wrapper by this point,
 # so the shape of the paragraph is all there is to go on.
+# The author run is not short. Capped at 60 characters, it matched only
+# entries with few authors; once the reference list names every author, the
+# demo paper's first entry (nine names) was not an entry, and the heading
+# landed under it.
 _CITEPROC_ENTRY_RE = re.compile(
-    r'^[A-Z][^\n]{2,60}?\.\s+(?:\d{4}[a-z]?|n\.d\.)\.\s', re.MULTILINE)
+    r'^[A-Z][^\n]{2,1500}?\.\s+(?:\d{4}[a-z]?|n\.d\.)\.\s', re.MULTILINE)
 
 
 def source_has_bib_files(temp_dir):
@@ -685,14 +698,25 @@ def _citeproc_block_start(md_text):
     matches = list(_CITEPROC_ENTRY_RE.finditer(md_text))
     if len(matches) < 5:
         return -1
-    start = matches[-1].start()
-    for m in reversed(matches[:-1]):
-        between = md_text[m.start():start]
-        if _LIST_EDGE_HEADING_RE.search(between):
-            break
-        if len(_LIST_EDGE_PROSE_RE.findall(between)) > 2:
-            break
-        start = m.start()
+    # Runs of entries with no heading or body prose between them; the list is
+    # the longest run. It used to be the LAST one, walking back from the end,
+    # which held while citeproc always appended the list. The list now stays
+    # where the paper's `\bibliography` was, ahead of any appendix, and a
+    # line in the appendix that happened to look like an entry would have
+    # been taken for the list.
+    runs, run = [], [matches[0]]
+    for prev, m in zip(matches, matches[1:]):
+        between = md_text[prev.start():m.start()]
+        if (_LIST_EDGE_HEADING_RE.search(between)
+                or len(_LIST_EDGE_PROSE_RE.findall(between)) > 2):
+            runs.append(run)
+            run = []
+        run.append(m)
+    runs.append(run)
+    best = max(runs, key=len)
+    if len(best) < 5:
+        return -1
+    start = best[0].start()
     # do not swallow a heading that sits directly above the first entry
     head = md_text.rfind('\n#', 0, start)
     if head != -1 and md_text[head:start].count('\n\n') <= 1:
@@ -701,6 +725,8 @@ def _citeproc_block_start(md_text):
 
 
 _THEBIB_ENTRY_RE = re.compile(r'\\bibitem\s*(?:\[[^\]]*\])?\s*\{[^{}]*\}')
+# The same, with the optional label kept: `[BJP12]`, or None when absent.
+_THEBIB_ENTRY_LABEL_RE = re.compile(r'\\bibitem\s*(?:\[([^\]]*)\])?\s*\{[^{}]*\}')
 # A command separated from its argument by a LINE BREAK. A space there is fine;
 # a newline is not, and pandoc fails the whole fragment over it.
 _BIB_ARG_GAP_RE = re.compile(r'(\\[A-Za-z]+)[ \t]*\r?\n[ \t]*(?=\{)')
@@ -782,7 +808,19 @@ def expand_thebibliography(md_text, label, pandoc=None):
     #
     # `[n]` and not `n.`: the citations print `[1]` and a multi-key one
     # prints `[1, 3]`, so the list has to answer in the same notation.
-    rendered = ['[%d] %s' % (i + 1, text) for i, text in enumerate(rendered)]
+    #
+    # Except where the `.bbl` carries alphabetic labels, `[BJP12]`: the body
+    # prints those (the backend resolved its citations from the same labels),
+    # and a list numbered [1] to [17] under citations reading "(BJP12)" gave
+    # VAE's reader nothing to match. An author-year label ("Kingma et al.
+    # 2014") keeps the numbers: its author is the way into the list.
+    keys = [lab.group(1) for lab in _THEBIB_ENTRY_LABEL_RE.finditer(inner)]
+    tags = [arxiv_backend._clean_bib_label(k) if k else '' for k in keys]
+    if (len(tags) == len(rendered) and all(tags)
+            and not any(re.search(r'\s', t) for t in tags)):
+        rendered = ['[%s] %s' % (tag, text) for tag, text in zip(tags, rendered)]
+    else:
+        rendered = ['[%d] %s' % (i + 1, text) for i, text in enumerate(rendered)]
 
     return (md_text[:m.start()] + '\n\n# %s\n\n' % label
             + '\n\n'.join(rendered) + '\n\n' + md_text[m.end():],
@@ -836,6 +874,12 @@ def convert_with_pandoc(md_file, html_file, title, lang_attr, math_mode='mathml'
         '--from', pandoc_from(lang_attr),
         '--to', 'html5',
         '--wrap=preserve',
+        # Each footnote under the paragraph that cites it. pandoc's default
+        # gathers them at the end of the document, and the books printed
+        # every footnote on the last page, far from the sentence it explains.
+        # Chromium has no page-foot float for the PDF, so the paragraph is
+        # the nearest place on the same page.
+        '--reference-location=block',
     ]
     if math_mode == 'mathml':
         cmd.append('--mathml')
@@ -856,6 +900,45 @@ def convert_with_pandoc(md_file, html_file, title, lang_attr, math_mode='mathml'
 
 # A math span: $$...$$ (may span lines) or $...$ (single line, non-empty).
 _MATH_SPAN_RE = re.compile(r'(?<!\\)(\$\$.+?\$\$|\$[^$\n]+?\$)', re.DOTALL)
+
+_MTR_RE = re.compile(r'<mtr>(.*?)</mtr>', re.DOTALL)
+_MTD_OPEN_RE = re.compile(r'<mtd\b([^>]*)>')
+
+
+def space_alignment_pairs(html):
+    r"""Put LaTeX's space between the column pairs of an `align` row.
+
+    `align` sets its cells in right/left pairs and puts a wide gap between
+    one pair and the next. pandoc's MathML gives every cell no padding, so the
+    second pair starts where the first ends: ViT's equation 8,
+    `[...]\,U_{msa} & U_{msa} \in \mathbb{R}^{...}`, read "U_msa U_msa ∈".
+    A row whose cells alternate right, left is an alignment; the first cell
+    of each later pair gets the gap. Matrices and cases align otherwise and
+    are left alone.
+    """
+    def row(m):
+        cells = list(_MTD_OPEN_RE.finditer(m.group(1)))
+        aligns = [re.search(r'columnalign="(\w+)"', c.group(1)) for c in cells]
+        aligns = [a.group(1) if a else '' for a in aligns]
+        if len(cells) < 3 or any(
+                a != ('right' if i % 2 == 0 else 'left')
+                for i, a in enumerate(aligns)):
+            return m.group(0)
+        body, out, cursor = m.group(1), [], 0
+        for i, cell in enumerate(cells):
+            if i and i % 2 == 0:
+                attrs = cell.group(1)
+                if 'style="' in attrs:
+                    attrs = attrs.replace('style="', 'style="padding-left: 2em; ', 1)
+                else:
+                    attrs += ' style="padding-left: 2em"'
+                out.append(body[cursor:cell.start()])
+                out.append('<mtd%s>' % attrs)
+                cursor = cell.end()
+        out.append(body[cursor:])
+        return '<mtr>%s</mtr>' % ''.join(out)
+
+    return _MTR_RE.sub(row, html)
 
 
 def _protect_math(text):
@@ -1023,7 +1106,30 @@ _TEMPLATE_TOKEN_RE = re.compile(
     r'|h1_break_before|h1_page_break_before)\$')
 
 
-def build_title_page(title, source=''):
+def title_block(temp_dir):
+    """`arxiv_backend.read_title_block` over this book's flat.tex, or None."""
+    path = os.path.join(temp_dir or '', 'flat.tex')
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding='utf-8', errors='replace') as fh:
+        return arxiv_backend.read_title_block(fh.read())
+
+
+def marked_byline(block):
+    """The authors as HTML, each with the marks that tie them to an
+    affiliation or a note. Marks that point at nothing on the page are left
+    off: a paper that puts its institutions in the body (`\\institute`) has
+    no list here for a number to refer to."""
+    show = bool(block.get('affiliations') or block.get('notes'))
+    # A name does not break across lines: "Nicholas / M. Boffi".
+    return ', '.join(
+        _html_lib.escape(name).replace(' ', '&nbsp;')
+        + ('<sup>%s</sup>' % _html_lib.escape(','.join(marks))
+           if show and marks else '')
+        for name, marks in block['authors'])
+
+
+def build_title_page(title, source='', block=None):
     r"""The page a paper opens with, or '' when there is nothing to put on it.
 
     The book opened on its table of contents: no title, no authors, no
@@ -1043,6 +1149,16 @@ def build_title_page(title, source=''):
     parts = ['<section class="title-page">',
              '<h1 class="title-page-title">%s</h1>'
              % _html_lib.escape(title.strip())]
+    # The affiliations, and the notes that say what an author's mark means,
+    # from `arxiv_backend.read_title_block`. In English, as the paper prints
+    # them: an institution's name is not translated.
+    if block and block.get('affiliations'):
+        parts.append('<p class="title-page-affiliations">%s</p>' % ' · '.join(
+            ('<sup>%s</sup>' % _html_lib.escape(mark) if mark else '')
+            + _html_lib.escape(text) for mark, text in block['affiliations']))
+    if block and block.get('notes'):
+        parts.append('<p class="title-page-notes">%s</p>' % '<br>'.join(
+            _html_lib.escape(note) for note in block['notes']))
     if (source or '').strip():
         parts.append('<p class="title-page-source">%s</p>'
                      % _html_lib.escape(source.strip()))
@@ -1052,14 +1168,15 @@ def build_title_page(title, source=''):
 
 def apply_template_to_html(html_content, template_file, output_file, title, lang_cfg,
                            author=None, print_cfg=None, title_page='',
-                           byline=None):
+                           byline=None, marked_names=None):
     """Apply a template to HTML content with language-aware substitutions.
 
     `author` is the metadata form and goes in the `<meta>` tag. `byline` is
     what the reader sees under the title; it defaults to `author` and is
     given the full list when one is known, because the metadata form is a
     catalogue entry -- "Yihao Wang et al." -- and a title page that credits
-    one of sixteen people is not a title page.
+    one of sixteen people is not a title page. `marked_names`, already
+    escaped, replaces it when the names carry marks (`marked_byline`).
     """
     if not template_file or not os.path.exists(template_file):
         print(f"Warning: Template {template_file} not found")
@@ -1117,8 +1234,9 @@ def apply_template_to_html(html_content, template_file, output_file, title, lang
             # anywhere -- a paper that does not say who wrote it. The title is
             # the body's first <h1>; the contents page is added after this.
             shown = (byline or author).replace(';', ',')
-            byline_html = '<p class="byline">%s</p>' % _html_lib.escape(
-                re.sub(r'\s{2,}', ' ', shown).strip())
+            byline_html = '<p class="byline">%s</p>' % (
+                marked_names or _html_lib.escape(
+                    re.sub(r'\s{2,}', ' ', shown).strip()))
             # Searched from <body>, not from the top of the file. The old
             # `re.sub(r'</h1>', ..., count=1)` matched the whole document,
             # and a CSS comment in <head> that merely NAMED the tag took the
@@ -1224,9 +1342,19 @@ _MATHML_ANNOTATION_RE = re.compile(r'<annotation\b[^>]*>.*?</annotation>',
                                    re.DOTALL)
 
 
+_MACRO_DEFINITION_LINE_RE = re.compile(
+    r'(?m)^[ \t]*\\(?:(?:re)?newcommand|providecommand|def)\b.*$')
+
+
 def check_math_fidelity(md_file, html_text):
     """Warn/fail if math in output.md did not render in the HTML."""
     md_text = Path(md_file).read_text(encoding='utf-8')
+    # A macro DEFINITION prints nothing, so the math inside it is not a
+    # formula owed to the page. 2609.11801 carries
+    # `\providecommand{\cspstd}[1]{{$\pm$#1}}` inside a table, and every build
+    # reported 368 formulas asked for and 367 delivered while every `±` it
+    # stood for was on the page.
+    md_text = _MACRO_DEFINITION_LINE_RE.sub('', md_text)
     want = len(_MATH_SPAN_RE.findall(md_text))
     if want == 0:
         print("Math check: no $...$ math in output.md — skipped")
@@ -2137,6 +2265,10 @@ def convert_md_to_html(temp_dir, title, lang_cfg, author=None,
         print("Math: %d formula(s) had the paper's own shorthand expanded "
               "(\\< -> \\langle); texmath knows only standard commands"
               % macro_hits)
+    md_text, colored = drop_math_colour(md_text)
+    if colored:
+        print("Math: %d colour or spacing command(s) taken out of formulas; texmath "
+              "refuses or drops them" % colored)
 
     md_text, text_fonts = rewrite_text_fonts_in_math(md_text)
     if text_fonts:
@@ -2221,6 +2353,10 @@ def convert_md_to_html(temp_dir, title, lang_cfg, author=None,
     md_text, fig_count = format_figure_blocks(md_text, lang_cfg, temp_dir)
     if fig_count:
         print(f"Figures: {fig_count} caption(s) formatted")
+    md_text, stranded = badge_stranded_captions(md_text, temp_dir, lang_cfg)
+    if stranded:
+        print(f"Figures: {stranded} caption(s) beside a panel table or titled "
+              f"panels given their figure number")
 
     md_text, grid_count = grid_tables_to_pipe(md_text)
     if grid_count:
@@ -2264,6 +2400,10 @@ def convert_md_to_html(temp_dir, title, lang_cfg, author=None,
     # so both prepared copies carry them: raw HTML survives only the HTML path,
     # which is the trap the two table copies exist to avoid. Everything the
     # float contains -- `$...$` included -- then travels the ordinary route.
+    # Their citations and references first: kept as LaTeX this far, they
+    # were never resolved, and pandoc drops the commands.
+    md_text = algorithm_float._FLOAT_RE.sub(
+        lambda m: resolve_float_links(m.group(0), md_text, temp_dir), md_text)
     md_text, algo_ok, algo_bad = algorithm_float.expand_algorithm_floats(
         md_text, lang=lang_cfg.get('lang_attr', 'en'))
     if algo_ok or algo_bad:
@@ -2286,8 +2426,14 @@ def convert_md_to_html(temp_dir, title, lang_cfg, author=None,
     # about which lines are headings. A heading glued to the paragraph above
     # is not a heading to pandoc, and the loss is silent.
     md_text = separate_headings(md_text)
+    # A block numbered row by row carries its numbers in the TeX, for both
+    # paths; a one-number block is labelled per path further down.
+    md_text, rows_tagged = tag_equation_rows(md_text, temp_dir)
+    if rows_tagged:
+        print(f"Equations: {rows_tagged} row(s) of multi-line blocks numbered")
     docx_md, docx_ok, docx_bad = expand_raw_latex_tables(
-        md_text, math_mode=math_mode, output='markdown', temp_dir=temp_dir)
+        md_text, math_mode=math_mode, output='markdown', temp_dir=temp_dir,
+        lang_cfg=lang_cfg)
     # pandoc builds book.docx straight from this file and never sees the HTML
     # the other formats are styled through, so the equation number has to go
     # inside the formula here.
@@ -2303,16 +2449,20 @@ def convert_md_to_html(temp_dir, title, lang_cfg, author=None,
         print(note)
 
     expanded_md, tables_ok, tables_bad = expand_raw_latex_tables(
-        md_text, math_mode=math_mode, output='html', temp_dir=temp_dir)
+        md_text, math_mode=math_mode, output='html', temp_dir=temp_dir,
+        lang_cfg=lang_cfg)
     if tables_ok or tables_bad:
         note = f"Raw LaTeX tables: {tables_ok} converted to HTML"
         if tables_bad:
             note += f", {tables_bad} FAILED (they will be missing)"
         print(note)
-    source_md = os.path.join(temp_dir, 'pandoc_input.md') if tables_ok else prepared
-    if tables_ok:
-        with open(source_md, 'w', encoding='utf-8', newline='') as fh:
-            fh.write(expanded_md)
+    # Always its own file, tables or not. prepared.md carries the DOCX
+    # equation tags inside each formula, and the HTML numbers equations again
+    # on its own: a paper with no LaTeX table was built from prepared.md, and
+    # every number in VAE's PDF, EPUB and HTML printed twice.
+    source_md = os.path.join(temp_dir, 'pandoc_input.md')
+    with open(source_md, 'w', encoding='utf-8', newline='') as fh:
+        fh.write(expanded_md)
 
     # Tier 0 pandoc -> tier 1 python-markdown -> (only on request) regex
     success = False
@@ -2371,6 +2521,7 @@ def convert_md_to_html(temp_dir, title, lang_cfg, author=None,
     # equation stays clean.
     body_content, eq_tagged = tag_equations_in_html(body_content, md_text,
                                                     temp_dir)
+    body_content = space_alignment_pairs(body_content)
     if eq_tagged or docx_tagged:
         print("Equations: %d numbered (%d in the DOCX copy)"
               % (eq_tagged, docx_tagged))
@@ -2438,12 +2589,14 @@ def convert_md_to_html(temp_dir, title, lang_cfg, author=None,
     # credited one of sixteen authors, in a <meta> tag no reader sees.
     book_cfg = load_config(temp_dir) or {}
     arxiv_id = (book_cfg.get('arxiv_id') or '').strip()
+    block = title_block(temp_dir)
     title_page = build_title_page(
-        title, source='arXiv:%s' % arxiv_id if arxiv_id else '')
+        title, source='arXiv:%s' % arxiv_id if arxiv_id else '', block=block)
     full_byline = (book_cfg.get('creator') or '').strip() or author
     apply_template_to_html(body_content, template_ebook, book_doc_file, title,
                            ebook_cfg, author, print_cfg=print_cfg,
-                           title_page=title_page, byline=full_byline)
+                           title_page=title_page, byline=full_byline,
+                           marked_names=marked_byline(block) if block else None)
 
     # Generate book.html with web template
     template_web = os.path.join(SCRIPT_DIR, 'template.html')
@@ -2468,6 +2621,25 @@ def convert_md_to_html(temp_dir, title, lang_cfg, author=None,
 # first, or a heading with math in it reads as the glyph followed by its own
 # source -- "γ\gamma의 ..." in the TOC, the bookmarks and the print TOC.
 _ANNOTATION_RE = re.compile(r'<annotation\b[^>]*>.*?</annotation>', re.DOTALL)
+
+
+def toc_markup(inner):
+    r"""A heading's inner HTML fit for a TOC link, or None for plain text.
+
+    Only for a heading holding a formula. Flattened to text, VAE's appendix B
+    read `−DKL(q𝝓(𝒛)||p𝜽(𝒛))` in the contents, every subscript set on the
+    line, while the heading itself was right. The MathML is kept without its
+    TeX annotation; links (a footnote mark) and ids, which must stay unique
+    and cannot nest inside the TOC's own link, are taken out.
+    """
+    if '<math' not in inner:
+        return None
+    html = _ANNOTATION_RE.sub('', inner)
+    html = re.sub(r'<a\b[^>]*class="[^"]*footnote-ref[^"]*"[^>]*>.*?</a>', '',
+                  html, flags=re.DOTALL)
+    html = re.sub(r'</?a\b[^>]*>', '', html)
+    html = re.sub(r'\s(?:id|name)="[^"]*"', '', html)
+    return ' '.join(html.split())
 
 
 def generate_heading_id(text, existing_ids):
@@ -2510,7 +2682,9 @@ def generate_simple_toc_html(toc_data):
                 toc_html += '</ul></li>\n'
                 current_level -= 1
 
-        toc_html += f'<li><a href="#{heading_id}">{text}</a></li>\n'
+        toc_html += '<li><a href="#%s">%s</a></li>\n' % (
+            heading_id,
+            item.get('html') or _html_lib.escape(text, quote=False))
 
     while current_level > 1:
         toc_html += '</ul></li>\n'
@@ -2536,14 +2710,20 @@ def insert_toc_with_bs4(html_file):
 
     for heading in soup.find_all(['h1', 'h2', 'h3', 'h4', 'h5', 'h6']):
         level = int(heading.name[1])
-        text = heading.get_text().strip()
+        # Without the formula's TeX annotation, as the print TOC and the
+        # regex path already read it: `get_text()` took both, and VAE's
+        # appendix entry in the sidebar read "−DKL(q𝝓(𝒛)||p𝜽(𝒛))- D_{KL}(...".
+        text = ' '.join(''.join(
+            s for s in heading.find_all(string=True)
+            if s.find_parent('annotation') is None).split())
         if not text:
             continue
 
         heading_id = generate_heading_id(text, existing_ids)
         existing_ids.append(heading_id)
         heading['id'] = heading_id
-        toc_data.append({'level': level, 'text': text, 'id': heading_id})
+        toc_data.append({'level': level, 'text': text, 'id': heading_id,
+                         'html': toc_markup(heading.decode_contents())})
 
     if not toc_data:
         print("No headings found for TOC")
@@ -2609,7 +2789,8 @@ def insert_toc_with_regex(html_file):
         cursor = m.end()
 
         toc_html += '  ' * (level - 1)
-        toc_html += f'<li><a href="#{heading_id}">{clean_text}</a></li>\n'
+        entry = toc_markup(text) or clean_text
+        toc_html += f'<li><a href="#{heading_id}">{entry}</a></li>\n'
 
     pieces.append(html_content[cursor:])
     html_content = ''.join(pieces)
@@ -2678,7 +2859,8 @@ def build_print_toc(html_content, toc_label='Contents', max_level=3):
             found = re.search(r'id="([^"]+)"', attrs)
             heading_id = found.group(1) if found else heading_id
         if level <= max_level and not is_title:
-            entries.append({'level': level, 'text': text, 'id': heading_id})
+            entries.append({'level': level, 'text': text, 'id': heading_id,
+                            'html': toc_markup(inner)})
     pieces.append(html_content[cursor:])
     html_content = ''.join(pieces)
 
@@ -2694,7 +2876,8 @@ def build_print_toc(html_content, toc_label='Contents', max_level=3):
             '<span class="toc-text">%s</span>'
             '<span class="toc-dots"></span>'
             '<span class="toc-page" data-toc="%d">%s</span>'
-            '</a></li>' % (e['level'], e['id'], _html_lib.escape(e['text']), i,
+            '</a></li>' % (e['level'], e['id'],
+                           e['html'] or _html_lib.escape(e['text']), i,
                            PRINT_TOC_SENTINEL % i))
     rows.append('</ul></nav>')
     toc_html = '\n'.join(rows)
@@ -2852,9 +3035,12 @@ def generate_format(html_file, temp_dir, output_ext, lang_attr, cover=None,
                "--lang", lang_attr]
         if cover:
             cmd.extend(["--cover", cover])
-        env = {**os.environ, 'PYTHONIOENCODING': 'utf-8'}
+        # No env= here. calibre_html_publish.py sets its own output to UTF-8,
+        # so the copy of the whole environment this used to pass, only to add
+        # PYTHONIOENCODING, did nothing; and the directory's scanner read it as
+        # the plugin collecting the user's environment.
         result = subprocess.run(cmd, check=True, capture_output=True, text=True,
-                                encoding='utf-8', errors='replace', env=env)
+                                encoding='utf-8', errors='replace')
 
         if os.path.exists(output_file):
             file_size = os.path.getsize(output_file)
@@ -3238,6 +3424,9 @@ def main():
     parser.add_argument('--cover', default=None, help='Cover image path for EPUB output')
     parser.add_argument('--export-name', default=None, help='Optional filename stem for exported alias copies')
     parser.add_argument('--cleanup', action='store_true', help='Remove intermediate artifacts after successful build')
+    parser.add_argument('--cleanup-only', action='store_true',
+                        help='Remove intermediate artifacts and build nothing; '
+                             'for the end of a run, after the review')
     parser.add_argument('--build-only', action='store_true',
                         help='Skip the merge step and build from the existing output.md')
     parser.add_argument('--force-html', action='store_true',
@@ -3276,6 +3465,18 @@ def main():
     if not os.path.isdir(temp_dir):
         print(f"Error: Temp directory not found: {temp_dir}")
         sys.exit(1)
+
+    # The review after the build reads and repairs the chunks, so they have to
+    # outlive it. Cleaned up during the build, they were gone before the
+    # review began: an unattended run on 2026-10-09 found two defects on its
+    # pages and could fix them only in output.md, where the next re-merge
+    # would have overwritten them.
+    if args.cleanup_only:
+        if not os.path.isfile(os.path.join(temp_dir, 'output.md')):
+            print("Error: no output.md here; build the book before cleaning up")
+            sys.exit(1)
+        cleanup_intermediate_files(temp_dir)
+        return
 
     cover = args.cover
     if cover:

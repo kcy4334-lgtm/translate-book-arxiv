@@ -47,6 +47,11 @@ _FIG_IMAGE_RE = re.compile(
     r'^!\[([^\]]*)\]\((images/fig(\d+)[^)]*)\)(?:\{[^}]*\})?'
     r'(?:[ \t]*`\{[^`\n]*\}`\{=[a-z]+\})?[ \t]*$',
     re.MULTILINE)
+# An extracted image followed on the same line by another one.
+_SHARED_IMAGE_LINE_RE = re.compile(
+    r'(?m)^(!\[[^\]]*\]\(images/fig\d+[^)]*\)(?:\{[^}]*\})?)[ \t]+(?=!\[)')
+_IMAGE_LINE_BREAK_RE = re.compile(
+    r'(?m)^([ \t]*!\[[^\]]*\]\(images/fig\d+[^)]*\)(?:\{[^}]*\})?)\\[ \t]*$')
 
 # How wide to draw one panel of a multi-panel float, by panel count.
 #
@@ -176,7 +181,11 @@ def unwrap_prose_environments(md_text):
 _THE_COUNTER_RE = re.compile(
     r'\\(?:re)?newcommand\s*\{?\s*\\the(figure|table)\s*\}?\s*'
     r'(\{(?:[^{}]|\{[^{}]*\})*\})')
-_SETCOUNTER_RE = re.compile(r'\\setcounter\s*\{(figure|table)\}\s*\{(-?\d+)\}')
+# Its own name. As `_SETCOUNTER_RE` it was replaced by the wider pattern
+# `read_fixed_counter_prefix` reads further down, so every counter's reset
+# reached the float walk and a negative value was not read at all.
+_FLOAT_SETCOUNTER_RE = re.compile(
+    r'\\setcounter\s*\{\s*(figure|table)\s*\}\s*\{\s*(-?\d+)\s*\}')
 
 
 def counter_events(tex):
@@ -204,10 +213,36 @@ def counter_events(tex):
         if '\\' in prefix:
             continue          # the prefix is a command; do not evaluate it
         events.append((m.start(), kind, 'prefix', prefix))
-    for m in _SETCOUNTER_RE.finditer(tex):
+    for m in _FLOAT_SETCOUNTER_RE.finditer(tex):
         events.append((m.start(), m.group(1), 'set', int(m.group(2))))
     events.sort(key=lambda e: e[0])
     return events
+
+
+_MINIPAGE_SPAN_RE = re.compile(
+    r'\\begin\{minipage\}.*?\\end\{minipage\}', re.DOTALL)
+
+
+_CAPTIONOF_KIND_RE = re.compile(r'\\captionof\s*\{(figure|table)\}')
+
+# What a float shows, as opposed to how it is spaced or labelled.
+_FLOAT_CONTENT_RE = re.compile(
+    r'\\includegraphics|\\begin\s*\{(?:tabular|tabularx|tabu|tikzpicture'
+    r'|algorithmic|lstlisting|verbatim)\*?\}')
+
+def _after_caption(body, caption, limit):
+    """Where the content after `caption` starts, or `limit` if none does.
+
+    Everything between -- the label, a `\\vspace`, a `\\bigskip` -- stays
+    with the caption. Cut just past the label instead, ResNet's Table 7
+    lost `tab:detection_voc` to Table 8, because a `\\vspace` stood between
+    its caption and its label.
+    """
+    end = _balanced_group(body, caption.end() - 1)
+    if end < 0 or end > limit:
+        return limit
+    content = _FLOAT_CONTENT_RE.search(body, end, limit)
+    return content.start() if content else limit
 
 
 def float_units(tex):
@@ -255,7 +290,7 @@ def float_units(tex):
         # `build_label_index`, the class table, `flat_equation_numbers` and
         # `read_pdf_section_prefixes` -- which is why a lint now refuses a
         # section walk that cannot see it.
-        walker = re.compile(r'\\(?:sub)*section(\*?)\s*\{'
+        walker = re.compile(r'\\(?:sub)*section(\*?)\s*(?:\[[^\]]*\]\s*)?\{'
                             r'|\\(appendix(?![a-zA-Z])'
                             r'|begin\s*\{append(?:ix|ices)\})')
         for m in walker.finditer(tex):
@@ -302,25 +337,56 @@ def float_units(tex):
                     and not any(s <= m.start() < e for s, e in nested)]
         # Split at caption STARTS, which is the one rule that survives both
         # layouts in the wild: content-then-caption and caption-then-content.
-        bounds = [0] + [m.start() for m in captions[1:]] + [len(body)]
+        # Except where each caption sits in a minipage of its own: there the
+        # minipage is the unit. Cut at the caption, ViT's figure 3 owned
+        # both images -- its own and figure 4's, which comes before figure
+        # 4's caption -- and the book printed them as one figure.
+        pages = [(p.start(), p.end()) for p in _MINIPAGE_SPAN_RE.finditer(body)]
+        # Content above the first caption means the float puts each caption
+        # under its content, so the cut goes after the previous caption and
+        # its label instead. PaLM stacks Figures 13 and 14 in one `figure*`,
+        # image-caption-image-caption; cut at the caption, Figure 13 owned
+        # both images and Figure 14 none.
+        below = bool(captions) and bool(
+            _FLOAT_CONTENT_RE.search(body, 0, captions[0].start()))
+        bounds = [0]
+        for prev, m in zip(captions, captions[1:]):
+            cut = m.start()
+            for s, e in pages:
+                if s <= m.start() < e and s > prev.start():
+                    cut = s
+                    break
+            else:
+                if below:
+                    cut = _after_caption(body, prev, m.start())
+            bounds.append(cut)
+        bounds.append(len(body))
         for index in range(max(1, len(captions))):
+            # `\captionof{table}` steps the TABLE counter wherever it stands.
+            # DDPM sets its first two tables side by side in minipages inside
+            # a `figure`; counted as figures, every later figure was two too
+            # high and the tables printed as "그림 3" and "그림 4".
+            this = kind
             if captions:
-                counters[kind] += 1
+                declared = _CAPTIONOF_KIND_RE.match(body, captions[index].start())
+                if declared:
+                    this = declared.group(1)
+                counters[this] += 1
             region = tex[base + bounds[index]:base + bounds[index + 1]]
             if not captions:
                 number = None                 # a float that numbers nothing
-            elif kind in scoped:
-                number = _counter_label(kind, counters[kind], parents,
+            elif this in scoped:
+                number = _counter_label(this, counters[this], parents,
                                         section_head)
-            elif prefixes[kind]:
+            elif prefixes[this]:
                 # The paper declared the prefix itself: `A\arabic{figure}`.
-                number = '%s%d' % (prefixes[kind], counters[kind])
-            elif float_styles.get(kind) == 'Roman':
-                number = roman_numeral(counters[kind])
+                number = '%s%d' % (prefixes[this], counters[this])
+            elif float_styles.get(this) == 'Roman':
+                number = roman_numeral(counters[this])
             else:
-                number = counters[kind]
+                number = counters[this]
             units.append({
-                'kind': kind,
+                'kind': this,
                 'number': number,
                 'start': base + bounds[index],
                 'stop': base + bounds[index + 1],
@@ -342,8 +408,47 @@ def read_float_units(temp_dir):
         return []
 
 
+def _file_stem(name):
+    """`fig0003_random_walk_hyp.png` -> `randomwalkhyp`, as `_graphic_stem` keys."""
+    name = _TRIMMED_NAME_RE.sub(r'\1', os.path.basename(name))
+    body = re.sub(r'^fig\d+_', '', name).rsplit('.', 1)[0]
+    return re.sub(r'[^0-9a-z]', '', body.lower())
+
+
 def figure_panels(temp_dir):
-    """{image filename: {'float': 2, 'letter': 'b', 'panels': 3, 'caption': True}}
+    """{image filename: its FIRST panel record}; see figure_panel_occurrences."""
+    occurrences = figure_panel_occurrences(temp_dir)
+    if occurrences is None:
+        return None
+    images_dir = os.path.join(temp_dir, 'images')
+    return {name: occurrences[_file_stem(name)][0]
+            for name in sorted(os.listdir(images_dir))
+            if _file_stem(name) in occurrences}
+
+
+def assign_panels(refs, occurrences):
+    """[panel record or None] per image reference, in order.
+
+    The k-th appearance of a file is the k-th figure that includes it. DDPM
+    shows the same sample grid as Figure 1's panel (b) and again, whole, as
+    Figure 13; keyed by file name alone, Figure 13 printed as "그림 1 (b)".
+    """
+    used, out = {}, []
+    for path in refs:
+        infos = _panel_for(occurrences, path)
+        if not infos:
+            out.append(None)
+            continue
+        k = used.get(id(infos), 0)
+        used[id(infos)] = k + 1
+        out.append(infos[min(k, len(infos) - 1)])
+    return out
+
+
+def figure_panel_occurrences(temp_dir):
+    """{image filename: [{'float': 2, 'letter': 'b', 'panels': 3, 'caption': True}, ...]}
+
+    One record per figure that includes the file, in source order.
 
     A float with three \\includegraphics is ONE figure with three panels, not
     three figures. Panels are matched to extracted files by name: SINQ has 17
@@ -364,30 +469,150 @@ def figure_panels(temp_dir):
     except OSError:
         return None
 
-    by_stem = {}
-    for name in files:
-        # extracted as fig0003_random_walk_hyp.png
-        body = re.sub(r'^fig\d+_', '', name).rsplit('.', 1)[0]
-        by_stem.setdefault(re.sub(r'[^0-9a-z]', '', body.lower()), name)
+    # Keyed by the graphic's stem, not the extracted file: one graphic can be
+    # extracted twice, once per spelling of its reference -- Neural ODE writes
+    # `plots/pred_legend.pdf` in Figure 8 and `plots/pred_legend` in Figure
+    # 10 -- and keyed by file the second copy matched no figure and printed
+    # as "그림 84", the number in its file name.
+    stems = {_file_stem(name) for name in files}
 
     out = {}
     for unit in float_units(tex):
         if unit['kind'] != 'figure':
             continue
-        resolved = []
-        for options, graphic in _GRAPHIC_RE.findall(tex[unit['start']:unit['stop']]):
-            name = by_stem.get(_graphic_stem(graphic, options))
+        region = tex[unit['start']:unit['stop']]
+        resolved, where = [], {}
+        for m in _GRAPHIC_RE.finditer(region):
+            options, graphic = m.group(1), m.group(2)
+            stem = _graphic_stem(graphic, options)
             # The same graphic can be included twice in one float
-            # (an overlay, a repeated panel); it is still one panel.
-            if name and name not in out and name not in resolved:
-                resolved.append(name)
+            # (an overlay, a repeated panel); it is still one panel. In two
+            # floats it is two figures (assign_panels).
+            if stem in stems and stem not in resolved:
+                resolved.append(stem)
+                where[stem] = m.start()
+        letters, cells = _panel_letters(region, resolved, where, with_cells=True)
         for index, name in enumerate(resolved):
-            out[name] = {'float': unit['number'],
-                         'letter': chr(ord('a') + index) if len(resolved) > 1 else None,
-                         'panels': len(resolved),
-                         'caption': (unit['number'] is not None
-                                     and index == len(resolved) - 1)}
+            out.setdefault(name, []).append(
+                {'float': unit['number'],
+                 'letter': letters[index],
+                 'cell': cells[index],
+                 'panels': len(resolved),
+                 'caption': (unit['number'] is not None
+                             and index == len(resolved) - 1)})
     return out or None
+
+
+def _panel_letters(region, resolved, where, with_cells=False):
+    """The letter each image prints under, or None.
+
+    With `with_cells`, also the captioned subfigure each image stands in
+    (an index, or None), so the images of one subfigure can be stacked.
+
+    By image when the float has no subfigure environments, as before. With
+    them, by the captioned subfigure an image stands in, printed once under
+    its last image: Neural ODE's Figure 10 has three panels of two plots
+    each, "(a) 30 time points", and lettering every image ran to (f).
+    """
+    none = [None] * len(resolved)
+    if len(resolved) < 2:
+        return (none, none) if with_cells else none
+    spans = [s for s in _panel_spans(region) if _panel_is_lettered(s[2])]
+    if not spans:
+        by_image = [chr(ord('a') + i) for i in range(len(resolved))]
+        return (by_image, none) if with_cells else by_image
+    owner = []
+    for stem in resolved:
+        at = where[stem]
+        owner.append(next((i for i, (s, e, _t) in enumerate(spans)
+                           if s <= at < e), None))
+    letters = []
+    for i, panel in enumerate(owner):
+        last = all(owner[j] != panel for j in range(i + 1, len(owner)))
+        letters.append(chr(ord('a') + panel) if panel is not None and last
+                       else None)
+    if with_cells:
+        # A cell is worth stacking only when it holds more than one image.
+        cells = [panel if panel is not None and owner.count(panel) > 1
+                 else None for panel in owner]
+        return letters, cells
+    return letters
+
+
+_MD_IMAGE_REF_RE = re.compile(r'!\[[^\]]*\]\(([^)\s]+)\)')
+
+
+def _block_bounds(text, at):
+    """(start, end) of the blank-line-separated block holding `at`."""
+    start = text.rfind('\n\n', 0, at)
+    start = 0 if start < 0 else start + 2
+    end = text.find('\n\n', at)
+    return start, len(text) if end < 0 else end
+
+
+def badge_stranded_captions(md_text, temp_dir, lang_cfg=None):
+    r"""Number the captions `format_figure_blocks` could not reach. (text, n).
+
+    It pairs an image standing alone with the paragraph after it. A figure
+    laid out otherwise kept its caption as an ordinary paragraph, with no
+    "그림 N", while the text pointed at "그림 N": GAN's panels sit in a
+    `tabular` (a table in the markdown), attention's under a title line in
+    two minipages, and the inventory, counting in other units, passed both.
+
+    The anchor is the figure's own images, which survive translation: the
+    caption is the first paragraph after the block holding the float's last
+    image, or before the block holding its first when the source writes the
+    caption on top. Only a float that has a caption and shows no badge yet.
+    """
+    lang_cfg = lang_cfg or {}
+    fig_label = lang_cfg.get('figure_label', 'Figure')
+    occurrences = figure_panel_occurrences(temp_dir) or {}
+    units = [u for u in read_float_units(temp_dir)
+             if u['kind'] == 'figure' and u['number'] is not None]
+    if not units or not occurrences:
+        return md_text, 0
+    flat = os.path.join(temp_dir, 'flat.tex')
+    with open(flat, 'r', encoding='utf-8', errors='replace') as fh:
+        tex = strip_tex_comments(fh.read())
+    count = 0
+    for unit in units:
+        number = unit['number']
+        label = f'{fig_label} {number}' + (
+            f' (Fig. {number})' if fig_label != 'Figure' else '')
+        if ('**%s' % label) in md_text:
+            continue
+        all_refs = list(_MD_IMAGE_REF_RE.finditer(md_text))
+        owners = assign_panels([m.group(1) for m in all_refs], occurrences)
+        refs = [m for m, info in zip(all_refs, owners)
+                if info and info['float'] == number]
+        if not refs:
+            continue
+        region = tex[unit['start']:unit['stop']]
+        cap = _CAPTION_CMD_RE.search(region)
+        graphic = region.find('\\includegraphics')
+        on_top = cap is not None and 0 <= cap.start() < graphic
+        if on_top:
+            first, _ = _block_bounds(md_text, refs[0].start())
+            before = md_text[:first].rstrip()
+            start = before.rfind('\n\n')
+            start = 0 if start < 0 else start + 2
+            target = (start, len(before))
+        else:
+            _, last = _block_bounds(md_text, refs[-1].start())
+            after = re.match(r'\s*', md_text[last:]).end()
+            start = last + after
+            end = md_text.find('\n\n', start)
+            target = (start, len(md_text) if end < 0 else end)
+        paragraph = md_text[target[0]:target[1]]
+        head = paragraph.lstrip()
+        if (not head or head.startswith(('#', '!', '|', '+', ':::', '**'))
+                or _MD_IMAGE_REF_RE.search(paragraph)):
+            continue
+        indent = len(paragraph) - len(head)
+        md_text = (md_text[:target[0] + indent] + '**%s** ' % label
+                   + md_text[target[0] + indent:])
+        count += 1
+    return md_text, count
 
 
 def figures_with_captions(temp_dir):
@@ -431,6 +656,10 @@ def _trim_of(options):
             return None
         out.append(float(hit.group(1)) * _PT_PER.get(hit.group(2), 1.0))
     return out
+
+
+# The name `apply_graphics_trim` gives a cropped copy, back to its source's.
+_TRIMMED_NAME_RE = re.compile(r'_trim(\.[A-Za-z]+)$')
 
 
 def apply_graphics_trim(md_text, temp_dir):
@@ -517,28 +746,56 @@ def _source_file(temp_dir, source):
     return None
 
 
+# A footnote reference is kept too: its brackets balance, and as entities
+# PaLM's Figure 7 printed `Lite.[^12]PaLM` with the note unlinked.
+_CAPTION_MATH_SPLIT_RE = re.compile(r'((?<!\\)\$[^$]+\$|\[\^[^\]\s]+\])')
+
+
 def _figure_caption_md(label, body):
     r"""`**label** body`, safe to sit inside an image's alt text."""
     body = (body or '').strip()
-    caption = f'**{label}** {body}'.strip() if body else f'**{label}**'
-    # Square brackets would close the alt-text span early. Escaping is safe
-    # here: normalize_latex_leftovers has already run, so nothing will re-read
-    # `\[` as display math afterwards.
-    caption = caption.replace('[', r'\[').replace(']', r'\]')
+    if not label:
+        # Never empty: pandoc makes a <figure> only of an image with alt
+        # text, and a bare image in a figure group took the caption's
+        # full-width row (Neural ODE's Figure 10 ran over eight pages). A
+        # literal no-break space; an escaped one (`\ `) became `![\](...)`.
+        caption = body or ' '
+    else:
+        caption = f'**{label}** {body}'.strip() if body else f'**{label}**'
+    # Square brackets would close the alt-text span early, so they are
+    # written as entities, which pandoc prints as plain brackets. Not as `\[`:
+    # the reader runs with tex_math_single_backslash, and ResNet's caption
+    # citation `\[41\]` came out as display math, a lone centred "41" between
+    # two halves of the caption. And only outside `$...$`, where a bracket is
+    # the formula's own and `\[` would break it.
+    caption = ''.join(
+        part if part.startswith(('$', '[^'))
+        else part.replace('[', '&#91;').replace(']', '&#93;')
+        for part in _CAPTION_MATH_SPLIT_RE.split(caption))
     # One line: implicit_figures needs the image alone in its paragraph, and a
     # newline inside the alt text would end it.
     return re.sub(r'\s*\n\s*', ' ', caption)
 
 
-def _last_of_float(matches, n, panels):
-    """Is the n-th match (1-based) the last panel of its float?"""
-    def float_of(match):
-        panel = (panels or {}).get(os.path.basename(match.group(2)))
+def _panel_for(panels, path):
+    """The panel an image reference shows, cropped or not.
+
+    A cropped panel is the same panel under `apply_graphics_trim`'s name.
+    Looked up as written it fell through to the number in its file name,
+    which is the extraction order: ViT's figure 10 printed as figures 11, 12
+    and 13, and each of those numbers then appeared twice in the book.
+    """
+    return (panels or {}).get(_file_stem(path))
+
+
+def _last_of_float(infos, n):
+    """Is the n-th image (1-based) the last panel of its float?"""
+    def float_of(panel):
         return panel['float'] if panel and panel['panels'] > 1 else None
 
-    if n >= len(matches):
+    if n >= len(infos):
         return True
-    return float_of(matches[n - 1]) != float_of(matches[n])
+    return float_of(infos[n - 1]) != float_of(infos[n])
 
 
 def format_figure_blocks(md_text, lang_cfg=None, temp_dir=None):
@@ -556,10 +813,22 @@ def format_figure_blocks(md_text, lang_cfg=None, temp_dir=None):
     lang_cfg = lang_cfg or {}
     fig_label = lang_cfg.get('figure_label', 'Figure')
     captioned = figures_with_captions(temp_dir)
-    panels = figure_panels(temp_dir)
+    occurrences = figure_panel_occurrences(temp_dir)
+    # Panels set side by side arrive on one line, `![](a)  ![](b)`, with the
+    # `\hspace` between them gone. Each must stand alone on its line to be
+    # read as a figure: ViT's figure 13 printed as two bare images with its
+    # caption a plain paragraph and no number.
+    split = 1
+    while split:                   # one panel per pass: the pattern is anchored
+        md_text, split = _SHARED_IMAGE_LINE_RE.subn('\\1\n\n', md_text)
+    # A `\\` between two stacked panels arrives as a hard line break after
+    # the first, `![](a)\`, and the line is no longer an image alone: Neural
+    # ODE's Figure 10 printed six bare plots and no number.
+    md_text = _IMAGE_LINE_BREAK_RE.sub(r'\1', md_text)
     matches = list(_FIG_IMAGE_RE.finditer(md_text))
     if not matches:
         return md_text, 0
+    infos = assign_panels([m.group(2) for m in matches], occurrences)
 
     pieces, cursor, count = [], 0, 0
     open_group, group_caption = False, ''
@@ -567,7 +836,7 @@ def format_figure_blocks(md_text, lang_cfg=None, temp_dir=None):
         if m.start() < cursor:
             continue
         alt, path = m.group(1), m.group(2)
-        panel = (panels or {}).get(os.path.basename(path))
+        panel = infos[n - 1]
         if panel:
             number, letter = panel['float'], panel['letter']
             wants_caption = panel['caption']
@@ -652,6 +921,11 @@ def format_figure_blocks(md_text, lang_cfg=None, temp_dir=None):
         # The label is bold so the print sheet can pick it out with
         # `figcaption strong`; the caption keeps whatever markdown it had.
         grouped = bool(panel and panel['panels'] > 1)
+        if grouped and not letter:
+            # A panel's other images print no letter; its letter goes under
+            # its last one (`_panel_letters`). Without this they took the
+            # whole figure's number, once per image.
+            label = ''
         if grouped and caption_md:
             # The float's caption belongs under the whole float, not under
             # whichever panel happened to carry it in the source. SINQ's
@@ -672,12 +946,28 @@ def format_figure_blocks(md_text, lang_cfg=None, temp_dir=None):
         # OWN box, which left each panel on a line of its own and spread one
         # float down a whole page.
         attr = ''
+        if grouped and not letter and caption == ' ':
+            # Its caption is a space held only so pandoc makes it a figure;
+            # the print sheet hides it rather than rule off nothing.
+            attr = '{.panel-more}'
         pieces.append(md_text[cursor:m.start()])
         if grouped and not open_group:
             pieces.append('\n\n::: figuregroup\n')
             open_group = True
+        # The images of one subfigure stack in one column, as the paper
+        # sets them: Neural ODE's Figure 10 is three columns of two plots.
+        cell = panel.get('cell') if (grouped and panel) else None
+        before = infos[n - 2] if n > 1 else None
+        after = infos[n] if n < len(infos) else None
+        same = lambda other: (other is not None and cell is not None
+                              and other.get('float') == panel['float']
+                              and other.get('cell') == cell)
+        if cell is not None and not same(before):
+            pieces.append('\n\n:::: panelstack\n')
         pieces.append(f'\n\n![{caption}]({path}){attr}\n\n')
-        if open_group and (not grouped or _last_of_float(matches, n, panels)):
+        if cell is not None and not same(after):
+            pieces.append('\n::::\n\n')
+        if open_group and (not grouped or _last_of_float(infos, n)):
             if group_caption:
                 pieces.append('\n%s\n' % group_caption)
                 group_caption = ''
@@ -718,10 +1008,13 @@ _XREF_LEAD = (r'(?:\b(?:Figs?|Figures?|Tabs?|Tables?|Secs?|Sections?|Eqs?|Eqn|'
 # [^()] matters: without it 'increase (Sec.\u00a0(sec:method))' lets the
 # leading \( swallow the outer bracket, 'Sec' is taken for the kind and the
 # label is captured as '(sec:method' -- which resolves to nothing.
+# A space may follow a colon (randmat labels `s: rows`), never a period:
+# "(Fig. G.12)" is a figure badge's own gloss, not a label, and read as one
+# it counted 56 unresolved references in gpt3's build.
 _XREF_BODY = (
     r'\(\s*(fig|figure|tab|table|eq|eqn|equation|sec|section|subsec|'
     r'app|appendix|alg|algorithm|thm|theorem|lem|lemma|def|definition|'
-    r'prop|proposition|cor|corollary)[:.]\s*([^()\s]+?)\s*\)')
+    r'prop|proposition|cor|corollary)(?::\s*|\.(?!\s))([^()\s]+?)\s*\)')
 _XREF_RE = re.compile(_XREF_LEAD + _XREF_BODY, re.IGNORECASE)
 
 # `\Cref{tab:a,tab:b}` is ONE reference naming two floats, and cleveref prints
@@ -872,11 +1165,12 @@ def build_float_numbers(temp_dir):
     return numbers
 
 
-_SUBENV_RE = re.compile(
-    r'\\begin\{(subfigure|subtable)\}(.*?)\\end\{\1\}', re.DOTALL)
-_SUBFLOAT_RE = re.compile(r'\\subfloat\s*(?:\[[^\]]*\])?\s*\{')
+_SUBENV_TAG_RE = re.compile(r'\\(begin|end)\{(?:subfigure|subtable)\}')
+# The old subfigure package's `\subfigure[..]{..}` command too (higgs_atlas);
+# not the subcaption environment, which `_SUBENV_TAG_RE` reads.
+_SUBFLOAT_RE = re.compile(r'\\(?:subfloat|subfigure)\s*(?:\[[^\]]*\])?\s*\{')
 # `\subfloat[Title]{...}` is lettered; `\subfloat{...}` is not.
-_SUBFLOAT_CAPTIONED_RE = re.compile(r'\\subfloat\s*\[[^\]]*\]\s*\{')
+_SUBFLOAT_CAPTIONED_RE = re.compile(r'\\(?:subfloat|subfigure)\s*\[[^\]]*\]\s*\{')
 _PANEL_CAPTION_RE = re.compile(r'\\caption(?![A-Za-z])')
 _SUBREF_RE = re.compile(r'\\subref\s*\{([^{}]+)\}')
 
@@ -915,8 +1209,20 @@ def _panel_spans(body):
     float's own \\caption and \\label.
     """
     spans = []
-    for m in _SUBENV_RE.finditer(body):
-        spans.append((m.start(), m.end(), m.group(2)))
+    # Outermost only, matched by depth. Neural ODE's two panels each hold a
+    # row of subfigures of their own; the first inner `\end{subfigure}` closed
+    # the panel, its `\caption{Two Moons}` fell outside every panel, and the
+    # figure counted three captions -- every later figure two too high.
+    depth, start = 0, 0
+    for m in _SUBENV_TAG_RE.finditer(body):
+        if m.group(1) == 'begin':
+            if depth == 0:
+                start, opened = m.start(), m.end()
+            depth += 1
+        elif depth:
+            depth -= 1
+            if depth == 0:
+                spans.append((start, m.end(), body[opened:m.start()]))
     for m in _SUBFLOAT_RE.finditer(body):
         close = _balanced_group(body, m.end() - 1)
         if close > 0:
@@ -1171,7 +1477,7 @@ def _label_token_re(theorem_envs):
         # so its appendix sections numbered 11 and 11.5 where the paper
         # prints A and A.5, and every `\ref` into them followed.
         r'\\(appendix(?![a-zA-Z])|begin\s*\{append(?:ix|ices)\})'
-        r'|\\((?:sub)*)section(\*?)\s*\{'
+        r'|\\((?:sub)*)section(\*?)\s*(?:\[[^\]]*\]\s*)?\{'
         r'|\\begin\{(' + alt + r')(\*?)\}'
         r'|\\begin\{(?:SC|wrap|sideways|long|floating)?(figure|table)\*?\}'
         r'|\\begin\{(tabular|lstlisting|listing|minted|verbatim'
@@ -1180,8 +1486,6 @@ def _label_token_re(theorem_envs):
         r'|lstlisting|listing|minted|verbatim|thebibliography)\*?\}'
         r'|\\label\s*\{([^}]+)\}')
 
-
-_LABEL_TOKEN_RE = _label_token_re(_DEFAULT_THEOREM_ENVS)
 
 _NUMBERED_MATH_ENVS = ('equation', 'align', 'gather', 'multline', 'eqnarray',
                        'alignat', 'flalign', 'IEEEeqnarray')
@@ -1215,6 +1519,10 @@ _CLASS_CONVENTIONS = {
     # well: AdamX prints `Baseline Algorithms To evaluate AdamX, ...` on one
     # line, bold then roman. Its eight such headings were "not found".
     'llncs': {'run_in_level': 3},
+    # A&A's aa.cls sets \paragraph with a negative after-skip, run-in:
+    # planck's thirteen `\paragraph{(1) Temperature masks.}` items open
+    # their paragraphs and have no line of their own to be found on.
+    'aa': {'run_in_level': 4},
     # IEEEtran prints TABLE I, TABLE II and Fig. 1, Fig. 2: Roman for tables
     # and arabic for figures, which is why only the table is listed. TinyVLA
     # is the paper that showed it, with all six of its disagreeing
@@ -1245,6 +1553,12 @@ def read_class_conventions(tex):
     if not m:
         return {}
     return _CLASS_CONVENTIONS.get(m.group(1).strip(), {})
+
+
+def _inside_subequations(tex, pos):
+    """Is `pos` inside a `subequations` group? Its rows letter one number."""
+    return (tex.rfind('\\begin{subequations}', 0, pos)
+            > tex.rfind('\\end{subequations}', 0, pos))
 
 
 def build_label_index(temp_dir):
@@ -1294,7 +1608,10 @@ def build_label_index(temp_dir):
     kind = None                         # and what kind of thing that is
     suspended = []                      # section context stacked over floats
     numbers = {}
+    skip_to = -1                        # end of a block already read row by row
     for m in token_re.finditer(tex):
+        if m.start() < skip_to:
+            continue
         if m.group(1):
             in_appendix = True
             section = [0, 0, 0]
@@ -1333,7 +1650,38 @@ def build_label_index(temp_dir):
                 current, kind = None, None
                 continue
             env = m.group(4)
-            if env in _NUMBERED_MATH_ENVS:
+            if env in _ROW_NUMBERED and not _inside_subequations(tex, m.start()):
+                # Each row takes its own number, unless `\nonumber` says
+                # otherwise, and a `\label` names the row it sits in. Counted
+                # once per environment, every label in ViT's four-row align
+                # resolved to "식 (1)", and the next align's label read (2)
+                # where the paper prints (5). The same rule as
+                # `_numbers_for_block`, so the label and the printed number
+                # cannot disagree.
+                inner = latex_rows.env_body(tex, m.end(), env)
+                last, pending = None, []
+                for row in latex_rows.split_rows(inner):
+                    labels = [lab.group(1).strip() for lab in
+                              re.finditer(r'\\label\s*\{([^}]+)\}', row)]
+                    if re.search(r'\\(?:nonumber|notag)\b', row):
+                        # A label in a row that takes no number names the next
+                        # row that does, as the papers print it: GAN puts
+                        # `\label{eq:G-criterion}` on a `\nonumber` first row
+                        # and cites the (4) below it.
+                        pending.extend(labels)
+                        continue
+                    counters['equation'] += 1
+                    last = _counter_label('equation', counters['equation'],
+                                          parents, section_head, fixed)
+                    for label in pending + labels:
+                        numbers.setdefault(label, (last, 'equation'))
+                    pending = []
+                for label in pending:          # none followed: the last one
+                    if last is not None:
+                        numbers.setdefault(label, (last, 'equation'))
+                skip_to = m.end() + len(inner)
+                current, kind = (last, 'equation') if last else (None, None)
+            elif env in _NUMBERED_MATH_ENVS:
                 counters['equation'] += 1
                 current = _counter_label('equation', counters['equation'],
                                          parents, section_head, fixed)
@@ -1380,6 +1728,23 @@ def build_label_index(temp_dir):
                 current, kind = suspended.pop()
         elif m.group(9) and current is not None:
             numbers.setdefault(m.group(9).strip(), (current, kind))
+    # Equation labels from the walk the printed numbers come from, so a
+    # reference and the number beside the formula cannot disagree. The walk
+    # above counts plain environments; planck's lettered groups and its
+    # macro-built equations put its references from (11) on one or more off.
+    try:
+        with open(flat, 'r', encoding='utf-8', errors='replace') as fh:
+            defined = strip_tex_comments(fh.read(), keep_definitions=True)
+    except OSError:
+        return numbers
+    units, _steps = equation_units(defined)
+    for unit in units:
+        # Every label the walk finds sits inside an equation, so it wins even
+        # over a section: planck writes `\be ... \label{plik1} \ee`, the
+        # walk above never saw an equation open, and the label named the
+        # section around it -- 3.3.1 where the paper prints (10).
+        for label in unit['labels']:
+            numbers[label.strip()] = (unit['printed'], 'equation')
     return numbers
 
 
@@ -1455,6 +1820,92 @@ def resolve_unprefixed_references(md_text, index, words, formats,
     return pattern.sub(sub, md_text), hits[0]
 
 
+def _xref_context(temp_dir, lang_cfg):
+    """(render_xref, words, formats, floats, index) for one book.
+
+    `render_xref(kind, name)` gives one label as the reader should see it,
+    or None. Shared by the markdown pass and the raw tables, which never
+    meet it: PaLM's table captions printed `[fig:contd_training_results]`.
+    """
+    fig_label = lang_cfg.get('figure_label', 'Figure')
+    tab_label = lang_cfg.get('table_label', 'Table')
+    floats = build_float_numbers(temp_dir)
+    index = build_label_index(temp_dir)
+    words = {'figure': fig_label, 'table': tab_label}
+    for slot, fallback in _XREF_WORDS.items():
+        words.setdefault(slot, lang_cfg.get(slot + '_label', fallback))
+    formats = dict(_XREF_FORMATS)
+    formats.update(lang_cfg.get('ref_formats') or {})
+
+    def render_xref(kind, name):
+        """One `kind:name` as the reader should see it, or None.
+
+        None means it did not resolve, and the caller then leaves the
+        reference exactly as it was rather than printing a wrong number.
+        """
+        source, slot = _XREF_KINDS.get(kind, (None, None))
+        if source is None:
+            return None
+        if source == 'float':
+            prefix = 'fig' if slot == 'figure' else 'tab'
+            # The label as written first: PaLM labels `table:palmchilla_evals`,
+            # and rebuilt as `tab:` the key matched nothing and the reference
+            # printed raw inside a figure caption.
+            number = floats.get('%s:%s' % (kind, name),
+                                floats.get('%s:%s' % (prefix, name)))
+        else:
+            entry = index.get('%s:%s' % (kind, name)) or index.get(name)
+            number = entry[0] if entry else None
+            # The prefix says what the author called it; the source says what
+            # it is. `\cref{lem:norm}` on a label sitting inside an equation
+            # printed `정리 3` into a book with no theorems in it.
+            #
+            # Only where the two are structurally different. An appendix is a
+            # section as far as the counter is concerned, so `section` is the
+            # generic bucket and not better information: overriding on it
+            # turned every `부록 A.10` into `A.10절`.
+            if entry and entry[1] in ('equation', 'algorithm') \
+                    and entry[1] in words and entry[1] != slot:
+                slot = entry[1]
+        if number is None:
+            return None
+        template = formats.get(slot, '{label} {number}')
+        return template.format(label=words[slot], number=number)
+    return render_xref, words, formats, floats, index
+
+
+def reference_renderer(temp_dir, lang_cfg=None):
+    r"""A function: the keys of one `\cref{...}` -> `Figure 27, Table 3`.
+
+    It returns None unless every key resolves, the rule `resolve_references`
+    keeps. For LaTeX that never becomes markdown before pandoc reads it: the
+    raw tables, whose `\cref` pandoc would print as the bare key.
+    """
+    if not temp_dir or not os.path.isfile(os.path.join(temp_dir, 'flat.tex')):
+        return lambda keys: None
+    render_xref = _xref_context(temp_dir, lang_cfg or {})[0]
+
+    def render(keys):
+        out, kind = [], None
+        for piece in keys.split(','):
+            piece = piece.strip()
+            if not piece:
+                continue
+            head = _XREF_PART_RE.match(piece)
+            if head:
+                kind, name = head.group(1).lower(), head.group(2)
+            elif kind:
+                name = piece
+            else:
+                return None
+            rendered = render_xref(kind, name)
+            if rendered is None:
+                return None
+            out.append(rendered)
+        return ', '.join(out) or None
+    return render
+
+
 def resolve_references(md_text, temp_dir, lang_cfg=None):
     """Turn [@key] into [N] and (fig:x) into 'Figure N'.
 
@@ -1495,44 +1946,8 @@ def resolve_references(md_text, temp_dir, lang_cfg=None):
     else:
         stats['cites_missed'] = len(_CITE_RE.findall(md_text))
 
-    floats = build_float_numbers(temp_dir)
-    index = build_label_index(temp_dir)
-    words = {'figure': fig_label, 'table': tab_label}
-    for slot, fallback in _XREF_WORDS.items():
-        words.setdefault(slot, lang_cfg.get(slot + '_label', fallback))
-    formats = dict(_XREF_FORMATS)
-    formats.update(lang_cfg.get('ref_formats') or {})
-
-    def render_xref(kind, name):
-        """One `kind:name` as the reader should see it, or None.
-
-        None means it did not resolve, and the caller then leaves the
-        reference exactly as it was rather than printing a wrong number.
-        """
-        source, slot = _XREF_KINDS.get(kind, (None, None))
-        if source is None:
-            return None
-        if source == 'float':
-            prefix = 'fig' if slot == 'figure' else 'tab'
-            number = floats.get('%s:%s' % (prefix, name))
-        else:
-            entry = index.get('%s:%s' % (kind, name)) or index.get(name)
-            number = entry[0] if entry else None
-            # The prefix says what the author called it; the source says what
-            # it is. `\cref{lem:norm}` on a label sitting inside an equation
-            # printed `정리 3` into a book with no theorems in it.
-            #
-            # Only where the two are structurally different. An appendix is a
-            # section as far as the counter is concerned, so `section` is the
-            # generic bucket and not better information: overriding on it
-            # turned every `부록 A.10` into `A.10절`.
-            if entry and entry[1] in ('equation', 'algorithm') \
-                    and entry[1] in words and entry[1] != slot:
-                slot = entry[1]
-        if number is None:
-            return None
-        template = formats.get(slot, '{label} {number}')
-        return template.format(label=words[slot], number=number)
+    render_xref, words, formats, floats, index = _xref_context(
+        temp_dir, lang_cfg)
 
     def xref_sub(m):
         parts = _xref_parts(m.group(1).lower(), m.group(2).strip())
@@ -1566,7 +1981,9 @@ def resolve_references(md_text, temp_dir, lang_cfg=None):
     lead_affix, trail_affix = template_affixes(formats, words)
     if lang_cfg.get('particle_agreement') is True:
         trail_affix = []
-    xref_re = _xref_regex(list(words.values()) + lead_affix, trail_affix)
+    ref_words = list(lang_cfg.get('ref_words') or ())
+    xref_re = _xref_regex(list(words.values()) + lead_affix + ref_words,
+                          trail_affix)
     if floats or index:
         md_text = xref_re.sub(xref_sub, md_text)
     else:
@@ -1574,12 +1991,13 @@ def resolve_references(md_text, temp_dir, lang_cfg=None):
 
     md_text, keyed = resolve_unprefixed_references(
         md_text, index, words, formats,
-        lead_words=lang_cfg.get('theorem_words')
-        or _DEFAULT_LANG_CONFIG.get('theorem_words'))
+        lead_words=list(lang_cfg.get('theorem_words')
+                        or _DEFAULT_LANG_CONFIG.get('theorem_words'))
+        + ref_words)
     stats['xrefs'] += keyed
 
     md_text, bare = resolve_bare_float_labels(md_text, temp_dir, words,
-                                              formats)
+                                              formats, ref_words)
     stats['xrefs'] += bare
     md_text, stats['doubled'] = drop_doubled_labels(md_text, words, formats,
                                                     lang_cfg)
@@ -1620,7 +2038,8 @@ _KO_PARTICLES = ('으로', '에서는', '에서', '에는', '에', '의', '을',
                  '는', '과', '와', '이', '가', '로', '도', '만', '부터', '까지')
 
 
-def resolve_bare_float_labels(md_text, temp_dir, words, formats):
+def resolve_bare_float_labels(md_text, temp_dir, words, formats,
+                              ref_words=()):
     r"""`(table-mixtral)` -> `표 9`. Returns (text, count).
 
     A cross-reference is recognised by its prefix -- `(tab:x)`, `(fig:y)`.
@@ -1633,6 +2052,10 @@ def resolve_bare_float_labels(md_text, temp_dir, words, formats):
     labelled `HT-SR`, which is also how it introduces the acronym. And only
     where a space precedes the bracket, which a gloss never has:
     `Self-Regularization(HT-SR)` has none, `그리고 (table-mixtral)에서` does.
+
+    The word in front is absorbed, as `_xref_regex` does for prefixed keys:
+    SBERT's translator kept `Table (table_stsb)` and the page read `Table 표
+    1`. `drop_doubled_labels` only collapses the same word twice.
     """
     known = {}
     for unit in read_float_units(temp_dir):
@@ -1644,7 +2067,12 @@ def resolve_bare_float_labels(md_text, temp_dir, words, formats):
             known.setdefault(label, (slot, unit['number']))
     if not known:
         return md_text, 0
-    pattern = re.compile(r'(?<=\s)\((%s)\)' % '|'.join(
+    leads = sorted({w for w in (words['figure'], words['table'],
+                                *ref_words) if w},
+                   key=len, reverse=True)
+    native = (r'(?:(?<!\w)(?:%s)[ \t ~]*)?'
+              % '|'.join(re.escape(w) for w in leads))
+    pattern = re.compile(_XREF_LEAD + native + r'(?<=[\s~])\((%s)\)' % '|'.join(
         sorted((re.escape(k) for k in known), key=len, reverse=True)))
 
     def sub(m):
@@ -1686,6 +2114,10 @@ def drop_abbreviated_label(md_text, label):
     return pattern.sub(strip, md_text), count[0]
 
 
+# Han ideographs and kana: scripts written without spaces between words.
+_UNSPACED_LABEL_RE = re.compile(r'^[぀-ヿ㐀-䶿一-鿿]+$')
+
+
 def drop_doubled_labels(md_text, words, formats, lang_cfg=None):
     r"""`4.1절 절과` -> `4.1절과`. Returns (text, n).
 
@@ -1706,13 +2138,20 @@ def drop_doubled_labels(md_text, words, formats, lang_cfg=None):
     tail = r'(?!\w)'
     if lang_cfg.get('particle_agreement') is True:
         tail = r'(?=(?:%s)?(?!\w))' % '|'.join(_KO_PARTICLES)
+    # A doubling sits inside one sentence, so the space between the two
+    # labels never holds a line break. Allowing one let a heading ending in
+    # the label meet the reference opening the next paragraph: 2609.11801's
+    # `#### 추가 추론 시 지표` over `표 7은 ...` came out `#### 추가 추론 시
+    # 지표 7은 ...`, the whole paragraph printed as a five-line heading.
+    gap = r'[^\S\n]'
     for slot, label in words.items():
         template = formats.get(slot, '{label} {number}')
         head, _sep, after = template.partition('{number}')
         esc = re.escape(label)
         if '{label}' in after:
             # Suffix style: `4.1절 절과` -> `4.1절과`.
-            pattern = re.compile(r'(\d[\d.]*' + esc + r')\s*' + esc + tail)
+            pattern = re.compile(r'(\d[\d.]*' + esc + r')' + gap + '*'
+                                 + esc + tail)
         elif '{label}' in head:
             # Prefix style: `그림 그림 1` -> `그림 1`. Anchored on the number,
             # so a sentence that merely repeats the word is left alone.
@@ -1740,7 +2179,15 @@ def drop_doubled_labels(md_text, words, formats, lang_cfg=None):
             # so this cannot tell them apart; it chooses the visible defect
             # over the invisible one, since a bare `(3)` still reads as an
             # equation reference and `式 式 (3)` reads as nothing.
-            pattern = re.compile(esc + r'\s+(' + esc
+            #
+            # That trade is Chinese and Japanese only. A language that puts
+            # spaces between words has a word boundary to read, and there
+            # the same match takes the end of a word: Korean `지표 표 7` is
+            # "the metric, Table 7", and collapsing it printed `지표 7`.
+            # Which kind of script the label is decides it, so a language
+            # nobody has run yet is covered.
+            lead = '' if _UNSPACED_LABEL_RE.match(label) else r'(?<!\w)'
+            pattern = re.compile(lead + esc + gap + r'+(' + esc
                                  + r'\s*[（(]?\s*[A-Za-z]?\d)')
             md_text, n = pattern.subn(r'\1', md_text)
             total += n
@@ -1854,63 +2301,225 @@ def _numbers_for_block(body):
     return total
 
 
+_DISPLAY_MACRO_DEF_RE = re.compile(
+    r'\\(?:re)?newcommand\s*\*?\s*\{?\s*\\([A-Za-z@]+)\s*\}?\s*(?:\[(\d)\])?\s*\{')
+_LETTER_GROUP_DEF_RE = re.compile(
+    r'\\(?:def|(?:re)?newcommand\s*\{?)\s*\\beglet(?![A-Za-z])')
+_MATH_ENV_CLOSE_RE = re.compile(
+    r'\\end\{(?:IEEEeqnarray|alignat|equation|align|gather|multline'
+    r'|eqnarray|flalign|empheq|dmath)\*?\}')
+
+
+def _expand_display_macros(tex):
+    r"""The paper's own macros that build a numbered display, written out.
+
+    planck's `\twoonesig{..}{..}{..}` IS an `equation`: the counter steps
+    inside the macro body, and a count of `\begin{equation}` in the body text
+    never sees it. Thirteen of planck's equations are made that way.
+    """
+    begin = tex.find('\\begin{document}')
+    if begin < 0:
+        return tex
+    defs = {}
+    for m in _DISPLAY_MACRO_DEF_RE.finditer(tex, 0, begin):
+        close = _balanced_group(tex, m.end() - 1)
+        if close < 0:
+            continue
+        body = tex[m.end():close - 1]
+        # The closing half too: planck's `\be` opens an equation and `\ee`
+        # closes it; expanding only the opener left an equation the walk
+        # could not see the end of.
+        if (_MATH_ENV_OPEN_RE.search(body) or _MATH_ENV_CLOSE_RE.search(body)
+                or 'subequations' in body):
+            defs[m.group(1)] = (int(m.group(2) or 0), body)
+    if not defs:
+        return tex
+    call = re.compile(r'\\(%s)(?![A-Za-z@])'
+                      % '|'.join(re.escape(n) for n in sorted(defs, key=len,
+                                                              reverse=True)))
+    out, cursor, doc = [], 0, tex[begin:]
+    for m in call.finditer(doc):
+        if m.start() < cursor:
+            continue
+        arity, body = defs[m.group(1)]
+        args, j = [], m.end()
+        for _ in range(arity):
+            k = j
+            while k < len(doc) and doc[k] in ' \t\n':
+                k += 1
+            end = _balanced_group(doc, k) if k < len(doc) and doc[k] == '{' else -1
+            if end < 0:
+                break
+            args.append(doc[k + 1:end - 1])
+            j = end
+        if len(args) != arity:
+            continue
+        for n, arg in enumerate(args, 1):
+            body = body.replace('#%d' % n, arg)
+        out.append(doc[cursor:m.start()])
+        out.append(body)
+        cursor = j
+    out.append(doc[cursor:])
+    return tex[:begin] + ''.join(out)
+
+
+def _letter_groups(tex):
+    r"""A&A's `\beglet`..`\endlet`, which letter equations, as `subequations`.
+
+    planck defines `\beglet` to step the parent counter once and print the
+    equations under it as 32a, 32b. Only when the paper defines the pair.
+    """
+    if not _LETTER_GROUP_DEF_RE.search(tex):
+        return tex
+    begin = tex.find('\\begin{document}')
+    if begin < 0:
+        return tex
+    doc = re.sub(r'\\beglet(?![A-Za-z])', r'\\begin{subequations}', tex[begin:])
+    doc = re.sub(r'\\endlet(?![A-Za-z])', r'\\end{subequations}', doc)
+    return tex[:begin] + doc
+
+
+_TAG_RE = re.compile(r'\\tag\*?\s*\{([^{}]*)\}')
+
+
+def equation_units(tex):
+    r"""Every equation number the paper prints, in order. Returns (units, steps).
+
+    `units` is [{'printed': '69a', 'labels': [...], 'numbered': True}], one per
+    number LaTeX sets -- an `equation`, or a row of an `align` that is not
+    `\nonumber` -- plus, with `'numbered': False`, the label of a
+    `subequations` group, which names the parent number. `steps` is how often
+    the counter advanced, which is what the printed maxima add up to.
+
+    One walk for the build's numbers, the labels and the probe. planck
+    letters four groups of equations (69a to 69d), builds thirteen equations
+    inside its own macros and tags none; counted as plain environments its
+    book printed (87) where the paper prints (69a).
+
+    Pass the comment-stripped text WITH its definitions
+    (`strip_tex_comments(raw, keep_definitions=True)`): the display macros
+    are read from them. Only the document body is walked, so a definition's
+    `\begin{equation}` is not counted as one.
+    """
+    tex = _letter_groups(_expand_display_macros(tex))
+    parents = read_counter_parents(tex)
+    for counter, parent in (read_class_conventions(tex).get('parents')
+                            or {}).items():
+        parents.setdefault(counter, parent)
+    fixed = read_fixed_counter_prefix(tex)
+    scoped = parents.get('equation') == 'section'
+    begin = tex.find('\\begin{document}')
+    if begin > 0:
+        tex = tex[begin:]
+    units, counter, steps = [], 0, 0
+    head, depth0, in_appendix = '', 0, False
+    group = None                      # [parent string, letters used]
+    skip_to = -1
+    # Sections, the appendix (which letters a section-scoped counter),
+    # lettered groups and the numbered displays, in one pass.
+    walk = re.compile(
+        r'\\(?:sub)*section(\*?)\s*(?:\[[^\]]*\]\s*)?\{'
+        r'|\\(appendix(?![a-zA-Z])|begin\s*\{append(?:ix|ices)\})'
+        r'|\\(begin|end)\{subequations\}'
+        r'|' + _MATH_ENV_OPEN_RE.pattern)
+    for m in walk.finditer(tex):
+        if m.start() < skip_to:
+            continue
+        if m.group(2):
+            in_appendix, depth0, head = True, 0, ''
+            if scoped:
+                counter = 0
+            continue
+        if m.group(1) is not None and m.group(0).lstrip('\\').startswith(
+                ('section', 'subsection', 'subsubsection')):
+            if m.group(1) or m.group(0).count('sub'):
+                continue
+            depth0 += 1
+            head = (chr(ord('A') + depth0 - 1) if in_appendix else str(depth0))
+            if scoped:
+                counter = 0
+            continue
+        if m.group(3) == 'begin':
+            counter += 1
+            steps += 1
+            parent = _counter_label('equation', counter, parents, head, fixed)
+            group = [parent, 0]
+            # A label before the first display names the whole group.
+            nxt = _MATH_ENV_OPEN_RE.search(tex, m.end())
+            lead = tex[m.end():nxt.start() if nxt else len(tex)]
+            labels = re.findall(r'\\label\s*\{([^}]+)\}', lead)
+            if labels:
+                units.append({'printed': parent, 'labels': labels,
+                              'numbered': False})
+            continue
+        if m.group(3) == 'end':
+            group = None
+            continue
+        env, star = m.group(4), m.group(5)
+        inner = latex_rows.env_body(tex, m.end(), env)
+        skip_to = m.end() + len(inner)
+        if star:
+            continue
+        if env == 'empheq':
+            # It names the environment it numbers as an argument, as
+            # `_numbers_for_block` reads it.
+            arg = _EMPHEQ_ARG_RE.match(inner)
+            if arg and arg.group(2):
+                continue
+            if arg:
+                env, inner = arg.group(1), inner[arg.end():]
+            rows = (latex_rows.split_rows(inner) if env in _ROW_NUMBERED
+                    else [inner])
+        elif env in _ROW_NUMBERED:
+            rows = latex_rows.split_rows(inner)
+        else:
+            rows = [inner]
+        pending = []
+        for row in rows:
+            labels = [l.strip() for l in re.findall(r'\\label\s*\{([^}]+)\}', row)]
+            if env in _ROW_NUMBERED and re.search(r'\\(?:nonumber|notag)\b', row):
+                pending.extend(labels)
+                continue
+            tag = _TAG_RE.search(row)
+            if tag:
+                printed = tag.group(1).strip()
+            elif group is not None:
+                group[1] += 1
+                printed = group[0] + 'abcdefghijklmnopqrstuvwxyz'[(group[1] - 1) % 26]
+            else:
+                counter += 1
+                steps += 1
+                printed = _counter_label('equation', counter, parents, head, fixed)
+            units.append({'printed': printed, 'labels': pending + labels,
+                          'numbered': True})
+            pending = []
+        if pending and units:
+            units[-1]['labels'].extend(pending)
+    return units, steps
+
+
 def flat_equation_numbers(temp_dir):
-    r"""The number strings the paper issues, in order, or None.
+    r"""The number strings the paper prints, in order, or None.
 
-    Only for a paper whose equation counter is scoped to something — Shor 1995
-    prints `(2.1)`. Derived from flat.tex because that is where the section
-    structure is: the merged markdown has headings but no reliable mapping back
-    to the source's own section numbering, and re-deriving it there would be a
-    second, disagreeing implementation of the same thing.
+    For the papers whose numbers are not simply 1, 2, 3: a counter scoped to
+    the section (Shor's `(2.1)`), lettered groups (planck's `(69a)`), a
+    `\tag`. Derived from flat.tex because that is where the structure is.
 
-    Returns None when the paper numbers flat, so nothing changes for it.
+    Returns None when the paper numbers 1..N, so nothing changes for it.
     """
     flat = os.path.join(temp_dir or '', 'flat.tex')
     if not temp_dir or not os.path.isfile(flat):
         return None
     try:
         with open(flat, 'r', encoding='utf-8', errors='replace') as fh:
-            tex = strip_tex_comments(fh.read())
+            tex = strip_tex_comments(fh.read(), keep_definitions=True)
     except OSError:
         return None
-    # The class counts too. `build_label_index` and `float_units` were taught
-    # this and THIS reader was not, so an amsart paper -- which scopes the
-    # equation counter to the section without saying so anywhere -- came back
-    # None here and had its equations numbered flat, 1, 2, 3, where its own
-    # pages print (2.1). The same shape of drift as K179, one file over.
-    parents = read_counter_parents(tex)
-    for counter, parent in (read_class_conventions(tex).get('parents')
-                            or {}).items():
-        parents.setdefault(counter, parent)
-    if parents.get('equation') != 'section':
+    units, _steps = equation_units(tex)
+    strings = [u['printed'] for u in units if u['numbered']]
+    if not strings or strings == [str(i) for i in range(1, len(strings) + 1)]:
         return None
-
-    numbers, head, count = [], '', 0
-    # The appendix branch is LAST so groups 1 and 2 keep their positions --
-    # the star and the environment are read by number a few lines down.
-    # Without it this walk counted sections straight through `\appendix` and
-    # issued 8.1 to 8.9 for equations 2609.04930 prints as A.1 and B.1. The
-    # fourth reader of the same fact, after `build_label_index`,
-    # `float_units` and the class table (K180, K185).
-    token = re.compile(r'\\(?:sub)*section(\*?)\s*\{'
-                       r'|\\begin\{(' + '|'.join(_NUMBERED_MATH_ENVS) +
-                       r')\}'
-                       r'|\\(appendix(?![a-zA-Z])'
-                       r'|begin\s*\{append(?:ix|ices)\})')
-    depth0 = 0
-    in_appendix = False
-    for m in token.finditer(tex):
-        if m.group(3):
-            in_appendix, depth0, head, count = True, 0, '', 0
-        elif m.group(2):
-            count += 1
-            numbers.append('%s.%d' % (head, count) if head else str(count))
-        elif not m.group(1) and m.group(0).count('sub') == 0:
-            depth0 += 1
-            head = (chr(ord('A') + depth0 - 1) if in_appendix
-                    else str(depth0))
-            count = 0
-    return numbers or None
+    return strings
 
 
 def equation_numbers(md_text, strings=None):
@@ -1947,6 +2556,96 @@ def equation_numbers(md_text, strings=None):
             counter += wanted
             out.append((start, end, None))
     return out
+
+
+# Environments whose rows are cells separated by `&`. The number goes in a
+# column of its own after the widest row, so the numbers line up with each
+# other and every row keeps its alignment. `gather` has one centred column
+# and no `&`; there the number follows the row.
+_COLUMN_ROW_ENVS = ('align', 'alignat', 'eqnarray', 'flalign')
+
+
+def _top_level_ampersands(row):
+    r"""`&` that separate cells of THIS row: not `\&`, not inside braces, not
+    inside a nested `cases` or `matrix`."""
+    count, brace, env, i, n = 0, 0, 0, 0, len(row)
+    while i < n:
+        ch = row[i]
+        if ch == '\\':
+            m = re.match(r'\\([A-Za-z@]+)', row[i:])
+            if not m:
+                i += 2
+                continue
+            if m.group(1) == 'begin':
+                env += 1
+            elif m.group(1) == 'end':
+                env = max(0, env - 1)
+            i += m.end()
+            continue
+        if ch == '{':
+            brace += 1
+        elif ch == '}':
+            brace = max(0, brace - 1)
+        elif ch == '&' and brace == 0 and env == 0:
+            count += 1
+        i += 1
+    return count
+
+
+def tag_equation_rows(md_text, temp_dir=None):
+    r"""Number each row of a block LaTeX numbers row by row. (text, count).
+
+    Such a block printed no number at all: `equation_numbers` leaves it
+    unlabelled, because one flush-right label cannot stand for four rows, and
+    pandoc drops `\tag`. ViT's eight equations showed one number between them,
+    and the text referred to (2) to (7) with nothing on the page to match.
+
+    Written into the TeX, so the HTML and the DOCX both carry it. Counted by
+    `equation_numbers`' own rule, so a row's number is the one its `\label`
+    resolves to.
+    """
+    blocks = [(m, _numbers_for_block(m.group(1)))
+              for m in _DISPLAY_MATH_BLOCK_RE.finditer(md_text)]
+    strings = flat_equation_numbers(temp_dir)
+    if strings is not None and len(strings) != sum(w for _m, w in blocks):
+        strings = None
+
+    pieces, cursor, counter, tagged = [], 0, 0, 0
+    for m, wanted in blocks:
+        if wanted <= 1:
+            counter += wanted
+            continue
+        body = m.group(1)
+        opened = _MATH_ENV_OPEN_RE.search(body)
+        if (not opened or opened.group(2) or opened.group(1) not in _ROW_NUMBERED
+                or opened.group(1) in ('empheq', 'IEEEeqnarray')):
+            counter += wanted
+            continue
+        env = opened.group(1)
+        inner = latex_rows.env_body(body, opened.end(), env)
+        rows = latex_rows.split_rows(inner)
+        widest = max(_top_level_ampersands(r) for r in rows)
+        out_rows = []
+        for row in rows:
+            if re.search(r'\\(?:nonumber|notag)\b', row):
+                out_rows.append(row)
+                continue
+            counter += 1
+            number = strings[counter - 1] if strings else counter
+            text, tail = row.rstrip(), row[len(row.rstrip()):]
+            if env in _COLUMN_ROW_ENVS:
+                pad = '&' * (widest - _top_level_ampersands(row) + 1)
+                text += ' %s \\qquad(%s)' % (pad, number)
+            else:
+                text += ' \\qquad(%s)' % number
+            out_rows.append(text + tail)
+            tagged += 1
+        start = m.start(1) + opened.end()
+        pieces.append(md_text[cursor:start])
+        pieces.append('\\\\'.join(out_rows))
+        cursor = start + len(inner)
+    pieces.append(md_text[cursor:])
+    return ''.join(pieces), tagged
 
 
 def tag_equations_for_markdown(md_text, temp_dir=None):
